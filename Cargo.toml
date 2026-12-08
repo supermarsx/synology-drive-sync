@@ -45,12 +45,12 @@ resolver = "3"
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive", "env"] }
-clap_complete = "4.6.11"
+clap_complete = "4.6.12"
 clap_mangen = "0.3.3"
 ctrlc = { version = "3.5.2", features = ["termination"] }
 crc32fast = "1.5.5"
 ignore = "0.4.34"
-keyring-core = "1.0.1"
+keyring-core = "1.1.0"
 md-5 = { version = "0.11.0", default-features = false }
 hmac = "0.13.0"
 # Already in the tree through `url` -> `idna`; named directly so path comparison can fold
@@ -67,19 +67,19 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "multipart", "rustls-no-provider"] }
 # Already in the tree through `reqwest`; named directly so an upload body can be a stream the
 # client watches for stalls (`api::UploadBody`), which a blocking reader cannot do.
-bytes = "1.12.1"
+bytes = "1.12.2"
 http-body = "1.1.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.11.1"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 toml = "1.2.1"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "zeroize"] }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 # The verified-pair index (`pair_index_redb`). Unix only: the index needs a file identity and a
 # status-change time, which Windows does not expose through a path stat, so it is never used
