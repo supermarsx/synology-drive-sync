@@ -541,7 +541,7 @@ class WorkflowWiringTests(unittest.TestCase):
         )
         self.assertIn(
             "FROM debian:trixie-slim@sha256:"
-            "a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runtime",
+            "8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime",
             dockerfile,
         )
         for instruction in re.findall(r"^FROM\s+([^\s]+)", dockerfile, re.MULTILINE):
@@ -579,7 +579,7 @@ class WorkflowWiringTests(unittest.TestCase):
             "lycheeverse/lychee-action": "e7477775783ea5526144ba13e8db5eec57747ce8",
             "pnpm/action-setup": "73e46992e05b19abd31f2f3c20e0e7370d762115",
             "rust-lang/crates-io-auth-action": "3268eb413133e2960fa4ae0e963ca76380c54cd9",
-            "taiki-e/install-action": "ab49d3c64680143e184118bed66a46419fc15519",
+            "taiki-e/install-action": "073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
         }
         uses_values = re.findall(
             r"^\s*(?:-\s+)?uses:\s+([^#\s]+)(?:\s+#.*)?$",
@@ -747,7 +747,7 @@ class WorkflowWiringTests(unittest.TestCase):
         }
         zig_installer = "run: bash .github/scripts/install-zig.sh"
         installer_action = (
-            "taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519"
+            "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83"
         )
         qemu_image = (
             "docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:"

@@ -30,11 +30,11 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Published after the root crate, at exactly the version it was stamped with; the path keeps
 # workspace builds on the checkout.
 synology-drive-sync = { version = "=0.26.66", path = "../.." }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 [dev-dependencies]
 md-5 = { version = "0.11.0", default-features = false }
