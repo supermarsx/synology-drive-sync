@@ -351,7 +351,10 @@ plan renders the reason and its explanation after the action line:
 | `size-differs` | Local and remote sizes differ | every compare mode |
 | `mtime-differs` | Sizes agree and the modification times differ at File Station's whole-second resolution: the remote second is neither the floor nor the rounded value of the local time | `metadata`; `content` only for an empty file or when no usable fingerprint pair exists |
 | `content-differs` | Sizes agree and the content digests did not compare equal | `content` |
+| `local-digest-unavailable` | Sizes and times agree, but the local file carries no MD5, so no content comparison happened and the file is uploaded rather than assumed equal | `content` |
+| `remote-digest-unavailable` | Sizes and times agree, but File Station produced no MD5 for the NAS file, so no content comparison happened and the file is uploaded rather than assumed equal | `content` |
 | `type-replaced` | A remote entry of the other kind occupies the path and is replaced | every compare mode |
+| `forced` | No comparison was made: the run asked for an unconditional re-upload (`--compare force`) | `force` |
 
 The reason never claims a comparison the selected mode did not make. `--compare size-only`
 therefore reports only `missing-remote`, `size-differs`, and `type-replaced`, and only
