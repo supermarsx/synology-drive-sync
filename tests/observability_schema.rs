@@ -824,6 +824,37 @@ fn schema_event_codes_match_the_core_enum_exactly() {
     assert_eq!(published, core);
 }
 
+/// A carried move names its destination as `path`, its source as `from` and the tier.
+#[test]
+fn strict_schema_accepts_an_entry_moved_record_and_rejects_a_bad_tier_or_source() {
+    let schema: Value = serde_json::from_str(SCHEMA_TEXT).expect("schema must be valid JSON");
+    let record = json!({
+        "schema": "sdsync.log.v1",
+        "timestamp_ms": 1,
+        "level": "info",
+        "event": "entry.moved",
+        "operation_id": null,
+        "attempt": null,
+        "metrics": {
+            "operations": 0, "files": 0, "bytes": 0, "elapsed_ms": 0,
+            "throughput_bytes_per_second": 0, "eta_ms": null
+        },
+        "profile": "photos",
+        "path": "/team/photos/new/a%20b.jpg",
+        "from": "/team/photos/old/a%20b.jpg",
+        "tier": "rename-identity"
+    });
+    assert_valid(&schema, &record);
+
+    let mut bad_tier = record.clone();
+    bad_tier["tier"] = json!("telepathy");
+    assert!(validate(&schema, &schema, &bad_tier, "$").is_err());
+
+    let mut raw_from = record.clone();
+    raw_from["from"] = json!("/team/photos/old/été.jpg");
+    assert!(validate(&schema, &schema, &raw_from, "$").is_err());
+}
+
 #[test]
 fn strict_schema_accepts_attributed_records_and_rejects_unsanitised_ones() {
     let schema: Value = serde_json::from_str(SCHEMA_TEXT).expect("schema must be valid JSON");

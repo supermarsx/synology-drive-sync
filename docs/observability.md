@@ -142,7 +142,7 @@ directory.created              entry.deleted
 retry.scheduled                cancellation.requested
 getinfo.batch_fallback         dns.pin_dropped
 run.partial                    entry.skipped                   entry.deferred
-entry.move_fallback            result_record.failed
+entry.move_fallback            entry.moved                     result_record.failed
 reconcile.evidence             reconcile.carry_canary_mismatch
 pair_index.served              pair_index.canary_mismatch      pair_index.unusable
 pair_index.store_failed
@@ -166,8 +166,9 @@ not have them, so every record listed before this release renders byte for byte 
 | `session` | `session.established` | SID length, whether a token was issued, the requested login format, and whether the server set a cookie. |
 | `call` | `api_call.*`, `retry.scheduled`, `getinfo.batch_fallback` | One HTTP round trip: see below. |
 | `reason` | `dns.pin_dropped`, `run.failed`, `run.partial`, `upload.failed`, `entry.skipped`, `entry.deferred`, `entry.move_fallback`, `result_record.failed` | The class of the failure, skip or deferral: one token from the closed list below. Never error text. |
+| `from`, `tier` | `entry.moved` | The source NAS path, sanitised as `path` is, and the tier that tied the new file to it: `rename-identity`, `copy-then-delete` or `content`. |
 | `profile` | records attributable to one profile | The profile name (`[A-Za-z0-9_-]`). Every record of a profile's sync or plan job carries it, including the transport's `api_call.*` and `retry.scheduled`. |
-| `path` | `upload.failed`, `entry.skipped`, `entry.deferred`, `entry.move_fallback`, `result_record.failed`, `deposit.recovered`, `deposit.warning`, and `run.failed` when the failure concerns one entry | Relative path of the entry concerned, percent-encoded so it stays one safe token and decodes exactly: every byte outside `A-Z a-z 0-9 . - _ / : ,` (non-ASCII, space and `%` included) is written `%XX`. Cut at 255 characters with a trailing `~`, which never splits an escape. Never on authentication or connection records. |
+| `path` | `upload.failed`, `entry.skipped`, `entry.deferred`, `entry.move_fallback`, `entry.moved` (the destination NAS path), `result_record.failed`, `deposit.recovered`, `deposit.warning`, and `run.failed` when the failure concerns one entry | Relative path of the entry concerned, percent-encoded so it stays one safe token and decodes exactly: every byte outside `A-Z a-z 0-9 . - _ / : ,` (non-ASCII, space and `%` included) is written `%XX`. Cut at 255 characters with a trailing `~`, which never splits an escape. Never on authentication or connection records. |
 
 `run.partial` replaces `run.completed` for a run that finished without error but left entries for
 the next run (changed during the run, a kept deletion, a refused server-side copy); the entries
@@ -200,6 +201,10 @@ fallbacks), or a NAS file a mirror run kept because the move planned from it fel
 (`move_fell_back_delete_next_run`: the next mirror run deletes it). A server-side copy that falls back
 to an upload is an `entry.move_fallback` too, with reason `server_copy_fallback`. None of them is a
 failure or a deferral: the file synced either way.
+
+`entry.moved` (info) is written once per rename or move carried on the NAS by File Station Rename or
+CopyMove instead of an upload: `path` is the destination NAS path, `from` the source and `tier` what
+tied the two. It is the only per-file record of a move in the event log.
 
 `reconcile.evidence` counts the pairs post-run reconciliation carried from the plan pass
 (`operations`) and verified live (`files`); `reconcile.carry_canary_mismatch` names a canary that

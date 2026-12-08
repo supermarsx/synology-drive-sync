@@ -277,6 +277,7 @@
             "entry.skipped",
             "entry.deferred",
             "entry.move_fallback",
+            "entry.moved",
             "result_record.failed",
             "reconcile.evidence",
             "reconcile.carry_canary_mismatch",
@@ -313,6 +314,16 @@
           "type": "string",
           "maxLength": 255,
           "pattern": "^([A-Za-z0-9._/:,-]|%[0-9A-F]{2})*~?$"
+        },
+        "from": {
+          "description": "On `entry.moved`: the source NAS path the move carried, sanitised and bounded exactly as `path` (which is then the destination NAS path).",
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^([A-Za-z0-9._/:,-]|%[0-9A-F]{2})*~?$"
+        },
+        "tier": {
+          "description": "On `entry.moved`: what tied the new file to the NAS file it carried.",
+          "$ref": "#/$defs/moveTier"
         }
       }
     },

@@ -3305,11 +3305,26 @@ fn a_move_to_another_folder_is_one_copymove_and_is_planned_as_a_move() {
     assert_eq!(action["steps"], "move");
     assert_eq!(action["verified_upload_fallback"], "only-before-bytes-move");
 
-    let sync = run(&renamed.sync("/team/mvx", &[]));
-    assert_success(&sync);
+    let mut logged = renamed.sync("/team/mvx", &[]);
+    logged.retain(|argument| *argument != "--quiet");
+    logged.splice(0..0, ["--log-format", "json", "--log-level", "info"]);
+    let sync = run(&logged);
+    assert_eq!(sync.status.code(), Some(0), "{:?}", sync);
     let document = stdout_json(&sync);
     assert_eq!(document["result"]["moved"], 1);
     assert_eq!(document["result"]["directories_created"], 1);
+    // The event log is the only per-file record of a move: destination, source and tier.
+    let stderr = String::from_utf8_lossy(&sync.stderr);
+    let moved: Vec<Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["event"] == "entry.moved")
+        .collect();
+    assert_eq!(moved.len(), 1, "one entry.moved record: {stderr}");
+    assert_eq!(moved[0]["level"], "info");
+    assert_eq!(moved[0]["path"], "/team/mvx/new/report.txt");
+    assert_eq!(moved[0]["from"], "/team/mvx/old/report.txt");
+    assert_eq!(moved[0]["tier"], "content");
     assert_eq!(
         renamed.server.file_contents("/team/mvx/new/report.txt"),
         Some(b"moved across".to_vec())

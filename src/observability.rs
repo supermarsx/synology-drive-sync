@@ -164,6 +164,10 @@ pub enum EventCode {
     /// mirror run kept the source of such a move for its next run. `path` names the entry and
     /// `reason` the cause (`move_*`).
     EntryMoveFallback,
+    /// A local rename or move was carried on the NAS by File Station Rename or CopyMove instead
+    /// of an upload. `path` is the destination NAS path, `from` the source NAS path and `tier`
+    /// what tied the new file to the NAS file.
+    EntryMoved,
     /// The `--result-record` file a supervisor reads could not be written.
     ResultRecordFailed,
     /// How post-run reconciliation proved content: `operations` pairs carried from the plan
@@ -213,7 +217,7 @@ impl EventCode {
     /// Exhaustive by construction: a new variant that is not listed here fails
     /// `every_event_code_has_a_stable_machine_and_human_name`, so no code can ship without a
     /// stable machine name and human message.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::RunBuild,
         Self::RunStarted,
         Self::RunCompleted,
@@ -248,6 +252,7 @@ impl EventCode {
         Self::EntrySkipped,
         Self::EntryDeferred,
         Self::EntryMoveFallback,
+        Self::EntryMoved,
         Self::ResultRecordFailed,
         Self::ReconcileEvidence,
         Self::ReconcileCarryCanaryMismatch,
@@ -303,6 +308,7 @@ impl EventCode {
             Self::EntrySkipped => "entry.skipped",
             Self::EntryDeferred => "entry.deferred",
             Self::EntryMoveFallback => "entry.move_fallback",
+            Self::EntryMoved => "entry.moved",
             Self::ResultRecordFailed => "result_record.failed",
             Self::ReconcileEvidence => "reconcile.evidence",
             Self::ReconcileCarryCanaryMismatch => "reconcile.carry_canary_mismatch",
@@ -364,6 +370,7 @@ impl EventCode {
             Self::EntryMoveFallback => {
                 "a rename or move was uploaded instead of carried on the NAS"
             }
+            Self::EntryMoved => "a rename or move was carried on the NAS",
             Self::ResultRecordFailed => "result record could not be written",
             Self::ReconcileEvidence => "reconciliation evidence",
             Self::ReconcileCarryCanaryMismatch => {
@@ -1805,6 +1812,10 @@ pub struct LogEvent {
     pub reason: Option<EventReason>,
     pub profile: Option<ProfileToken>,
     pub path: Option<EntryPath>,
+    /// The source NAS path of an `entry.moved`, sanitised as `path` is.
+    pub from: Option<EntryPath>,
+    /// The tier of an `entry.moved`: a closed token from the plan's `MoveTier`.
+    pub tier: Option<&'static str>,
 }
 
 impl LogEvent {
@@ -1823,6 +1834,8 @@ impl LogEvent {
             reason: None,
             profile: None,
             path: None,
+            from: None,
+            tier: None,
         }
     }
 
@@ -1838,6 +1851,18 @@ impl LogEvent {
 
     pub fn path(mut self, path: &str) -> Self {
         self.path = Some(EntryPath::percent_encoded(path));
+        self
+    }
+
+    /// The source of a move, sanitised exactly as `path` is.
+    pub fn from(mut self, from: &str) -> Self {
+        self.from = Some(EntryPath::percent_encoded(from));
+        self
+    }
+
+    /// What tied a move's new file to its NAS file.
+    pub fn tier(mut self, tier: crate::plan::MoveTier) -> Self {
+        self.tier = Some(tier.as_str());
         self
     }
 
@@ -1917,6 +1942,12 @@ impl LogEvent {
         if let Some(path) = self.path {
             object.insert("path".to_owned(), path.as_str().into());
         }
+        if let Some(from) = self.from {
+            object.insert("from".to_owned(), from.as_str().into());
+        }
+        if let Some(tier) = self.tier {
+            object.insert("tier".to_owned(), tier.into());
+        }
         value
     }
 
@@ -1978,6 +2009,14 @@ impl LogEvent {
         if let Some(path) = self.path {
             use std::fmt::Write as _;
             let _ = write!(line, " path={path}");
+        }
+        if let Some(from) = self.from {
+            use std::fmt::Write as _;
+            let _ = write!(line, " from={from}");
+        }
+        if let Some(tier) = self.tier {
+            use std::fmt::Write as _;
+            let _ = write!(line, " tier={tier}");
         }
         line
     }
@@ -3021,7 +3060,9 @@ mod tests {
                 .session(session)
                 .reason(EventReason::LocalIo)
                 .profile("photos")
-                .path("albums/2026/a.jpg");
+                .path("albums/2026/a.jpg")
+                .from("albums/2025/a.jpg")
+                .tier(crate::plan::MoveTier::Content);
             collect_keys(&event.json_value(), &mut keys);
         }
 
@@ -3043,6 +3084,9 @@ mod tests {
             // sanitised path), and the path is opt-in per record.
             "reason",
             "path",
+            // A carried move names its source and the tier that tied the files.
+            "from",
+            "tier",
             // Metrics.
             "operations",
             "files",

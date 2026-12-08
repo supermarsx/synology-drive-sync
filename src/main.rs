@@ -3389,7 +3389,8 @@ fn prepare_and_run_sync_reporting(
                             ExecutionEvent::PathDeferred { .. } => None,
                             // Counted in the result's `renamed`, and named on the `-v` line below.
                             ExecutionEvent::Renamed { .. } => None,
-                            // Counted in the result's `moved`, and named on the `-v` line below.
+                            // Counted in the result's `moved`, logged as `entry.moved` below, and named on the
+                            // `-v` line.
                             ExecutionEvent::Moved { .. } => None,
                             // Each is an `entry.move_fallback` with its path and cause, logged with
                             // the run's entries, and counted in the result.
@@ -3420,6 +3421,28 @@ fn prepare_and_run_sync_reporting(
                                     .reason(EventReason::ServerCopyFallback)
                                     .profile(profile)
                                     .path(relative),
+                            )
+                        {
+                            record_progress_failure(
+                                &execution_log_failure_for_report,
+                                error.to_string(),
+                            );
+                            cancellation_for_report.cancel();
+                        }
+                        // A move carried on the NAS is the only per-file record the package keeps
+                        // of it: destination as `path`, the source as `from`, and the tier.
+                        if let ExecutionEvent::Moved {
+                            from_remote_path,
+                            to_remote_path,
+                            tier,
+                        } = &event
+                            && let Some(logger) = &execution_logger
+                            && let Err(error) = logger.emit(
+                                LogEvent::new(EventLogLevel::Info, EventCode::EntryMoved)
+                                    .profile(profile)
+                                    .path(to_remote_path)
+                                    .from(from_remote_path)
+                                    .tier(*tier),
                             )
                         {
                             record_progress_failure(
