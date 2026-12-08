@@ -3030,6 +3030,58 @@ fn a_folder_made_and_removed_leaves_nothing_to_run_for_a_routine_that_cannot_del
     );
 }
 
+/// A removal in a routine that cannot delete rides along: with a create in another folder in
+/// the same episode the run is scoped to both, so the old name of a copy-then-delete is listed.
+#[test]
+fn a_removal_rides_along_with_a_change_in_a_routine_that_cannot_delete() {
+    let h = realtime_harness("rider");
+    h.wait_for("arm", PATIENT, |h| armed_generation(h, "docs").is_some());
+    deleted(&h, "a");
+    change(&h, "b");
+    h.wait_for("the dispatch", PATIENT, |h| h.launched() == 1);
+    let args = launched_args(&h, 0);
+    let elements: Vec<(&str, &str)> = args
+        .windows(2)
+        .filter(|w| w[0] == "--scope" || w[0] == "--scope-shallow")
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+    assert_eq!(
+        elements,
+        [("--scope-shallow", "a"), ("--scope-shallow", "b")],
+        "{args:?}"
+    );
+}
+
+/// A removal alone is not pending and never starts a run, however long it waits.
+#[test]
+fn a_removal_alone_starts_no_run_in_a_routine_that_cannot_delete() {
+    let h = realtime_harness("rider-alone");
+    h.wait_for("arm", PATIENT, |h| armed_generation(h, "docs").is_some());
+    deleted(&h, "a");
+    thread::sleep(Duration::from_millis(1600));
+    assert_eq!(h.launched(), 0, "{:?}", h.logs());
+    let status = h.ask(Request::Status);
+    assert_eq!(status["routines"][0]["pending_change"], false, "{status}");
+}
+
+/// A rider whose folder was removed afterwards is forgotten: no `scope_not_found`.
+#[test]
+fn a_rider_whose_folder_was_removed_is_not_a_scope_element() {
+    let h = realtime_harness("rider-removed");
+    h.wait_for("arm", PATIENT, |h| armed_generation(h, "docs").is_some());
+    deleted(&h, "a/gone");
+    h.tx.send(Msg::Change(ChangeEvent::Deleted {
+        routine: "docs".into(),
+        dir: "a/gone".into(),
+        depth: Depth::Recursive,
+    }))
+    .unwrap();
+    change(&h, "b");
+    h.wait_for("the dispatch", PATIENT, |h| h.launched() == 1);
+    let args = launched_args(&h, 0);
+    assert!(!args.iter().any(|a| a.starts_with("a/gone")), "{args:?}");
+}
+
 /// A routine that may delete keeps the removed folder's own element (the NAS may hold it) and
 /// its parent's, so the set always names a folder that exists.
 #[test]

@@ -122,10 +122,15 @@ sync (every 24 hours, after an overflow, at start-up, after a rules change), int
 keep the core's default of 25. The shell engine runs without the pair index and has no canary.
 
 **Removals are not changes when deletion is off.** A routine that does not allow deletion (`allow_delete=false`, so the run
-is started with `--no-delete`) ignores an inotify delete event: it can only find nothing to do. The events are counted in
-`ctl status` (`ignored_delete_events`) and named (`routine_events_ignored`, the first and then at most hourly). A rename
+is started with `--no-delete`) does not run for an inotify delete event: it can only find nothing to do. The events are
+counted in `ctl status` (`ignored_delete_events`) and named (`routine_events_ignored`, the first and then at most hourly). A rename
 still counts, because its new name is something to upload, and so does the removal of the source's own `.sdsyncignore`,
-which re-includes what it excluded. The polling fallback cannot tell a removal from any other change
+which re-includes what it excluded. A removal is not wasted, though: the folder it happened in rides along (as a shallow scope
+element) with any run that a create, a modify or a move makes due in the same pending period, so a tool that copies a file
+and deletes the original (Explorer across volumes, some SMB clients) lets the run see both the new name and the old one
+and carry the move as a rename instead of a second upload. A removal with nothing else pending starts no run and costs no
+listing. If more folders ride than the scope cap (1024) takes, that run reads the whole tree and says so
+(`routine_riders_overflow`). The polling fallback cannot tell a removal from any other change
 and reports them all.
 
 **A change that changes nothing is not run.** Many events leave a directory exactly as the last sync saw it
