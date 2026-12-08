@@ -3496,6 +3496,69 @@ fn a_rename_refused_after_its_copymove_is_finished_by_the_next_run() {
     assert_eq!(renamed.server.file_contents("/team/mv3/b/x.bin"), None);
 }
 
+/// A move candidate whose MD5 File Station cannot produce proves nothing: the new file is uploaded,
+/// named `md5-unavailable` with that candidate, and the candidate is neither withheld nor touched.
+#[test]
+fn a_move_candidate_whose_md5_fails_is_named_and_the_file_uploaded() {
+    let renamed = Renamed::new(
+        "move-md5-fails",
+        "/team/mvf",
+        "old/a.txt",
+        "new/a.txt",
+        b"proof unavailable",
+    );
+    renamed
+        .server
+        .fail_next_api_operation("SYNO.FileStation.MD5.start", 599);
+    let sync = run(&renamed.sync("/team/mvf", &[]));
+    assert_success(&sync);
+    let document = stdout_json(&sync);
+    assert_eq!(
+        document["plan"]["move_fallbacks"],
+        json!([{"relative": "new/a.txt", "from_relative": "old/a.txt", "cause": "md5-unavailable"}])
+    );
+    assert_eq!(document["result"]["move_fallbacks"], 1);
+    assert_eq!(document["result"]["uploaded"], 1);
+    assert_eq!(document["result"]["moved"], 0);
+    assert_eq!(document["result"]["deferred"], json!([]));
+    assert_eq!(
+        renamed.server.file_contents("/team/mvf/old/a.txt"),
+        Some(b"proof unavailable".to_vec())
+    );
+}
+
+/// Under `--delete`, a candidate whose MD5 proves it is not the renamed file is no move source:
+/// its deletion guard is downloaded as it always was, and it is deleted after the new file is
+/// uploaded.
+#[test]
+fn a_candidate_that_does_not_prove_equal_is_still_deleted_under_its_guard() {
+    let renamed = Renamed::new(
+        "move-guard",
+        "/team/mvg",
+        "old/a.txt",
+        "new/a.txt",
+        b"old content!",
+    );
+    fs::write(renamed.source_child("new/a.txt"), b"NEW content!").expect("rewrite the new file");
+    let sync = run(&renamed.sync("/team/mvg", &["--delete"]));
+    assert_success(&sync);
+    let document = stdout_json(&sync);
+    assert_eq!(document["result"]["moved"], 0);
+    assert_eq!(document["result"]["uploaded"], 1);
+    assert_eq!(document["result"]["deleted"], 2);
+    assert_eq!(
+        document["plan"]["move_fallbacks"][0]["cause"],
+        "content-differs"
+    );
+    assert_eq!(document["result"]["move_sources_kept"], json!([]));
+    assert!(renamed.count(DOWNLOAD) >= 1, "{:?}", renamed.operations());
+    assert_eq!(renamed.server.file_contents("/team/mvg/old/a.txt"), None);
+    assert_eq!(
+        renamed.server.file_contents("/team/mvg/new/a.txt"),
+        Some(b"NEW content!".to_vec())
+    );
+}
+
 /// A remote-only entry replaced after planning is kept, named, and reported as a partial run.
 ///
 /// It used to fail the run, which preserved this entry and also abandoned every other deletion and

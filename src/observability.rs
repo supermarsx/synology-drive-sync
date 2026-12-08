@@ -4348,4 +4348,31 @@ mod tests {
             std::process::id()
         ))
     }
+
+    /// Every move fallback cause has its own `entry.move_fallback` reason, in the `move_` family.
+    #[test]
+    fn every_move_fallback_cause_has_its_own_event_reason() {
+        let reasons = crate::plan::MoveFallbackCause::ALL
+            .iter()
+            .map(|cause| EventReason::of_move_fallback(*cause))
+            .collect::<Vec<_>>();
+        let names = reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), crate::plan::MoveFallbackCause::ALL.len());
+        for (cause, reason) in crate::plan::MoveFallbackCause::ALL.iter().zip(&reasons) {
+            assert_eq!(
+                reason.as_str(),
+                format!(
+                    "move_{}",
+                    cause.as_str().trim_start_matches("move-").replace('-', "_")
+                ),
+                "{cause}"
+            );
+            assert!(EventReason::ALL.contains(reason));
+        }
+        assert!(EventReason::ALL.contains(&EventReason::MoveFellBackDeleteNextRun));
+        assert_eq!(EventCode::EntryMoveFallback.as_str(), "entry.move_fallback");
+    }
 }

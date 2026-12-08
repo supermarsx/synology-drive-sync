@@ -13449,6 +13449,157 @@ mod tests {
         }
     }
 
+    /// A plan with one move, one fallback and one kept source, as every output form renders it.
+    fn moving_plan() -> SyncPlan {
+        let digest = synology_drive_sync::integrity::ContentMd5::from_bytes([0x3c; 16]);
+        let mut plan = empty_plan();
+        plan.moves.push(plan::MoveAction {
+            from_relative: "a/x.bin".to_owned(),
+            from_remote_path: "/share/root/a/x.bin".to_owned(),
+            from_local_relative: "a/x.bin".to_owned(),
+            to_relative: "b/y.bin".to_owned(),
+            to_remote_path: "/share/root/b/y.bin".to_owned(),
+            local: local_file("b/y.bin", 9, 1_700_000_000_000),
+            expected_size: 9,
+            content_md5: digest,
+            proof: synology_drive_sync::integrity::ContentMatch::Md5Only,
+            source_snapshot: RemoteSnapshot {
+                kind: local::EntryKind::File,
+                size: 9,
+                mtime_seconds: 1_700_000_000,
+                content_md5: None,
+                require_mtime: true,
+            },
+            steps: plan::MoveSteps::MoveThenRename {
+                destination_folder: "/share/root/b".to_owned(),
+                intermediate: "/share/root/b/x.bin".to_owned(),
+                new_name: "y.bin".to_owned(),
+            },
+            mirror: true,
+        });
+        plan.move_fallbacks.push(plan::MoveFallback {
+            relative: "c/new.bin".to_owned(),
+            from_relative: Some("c/old.bin".to_owned()),
+            cause: plan::MoveFallbackCause::ContentDiffers,
+        });
+        plan.move_sources_kept.push(plan::KeptMoveSource {
+            relative: "d/kept.bin".to_owned(),
+            remote_path: "/share/root/d/kept.bin".to_owned(),
+        });
+        plan
+    }
+
+    #[test]
+    fn moves_their_fallbacks_and_kept_sources_are_rendered_in_every_output_form() {
+        let plan = moving_plan();
+        assert_eq!(operation_count(&plan), 1);
+        let value = plan_value(&plan);
+        assert_eq!(value["summary"]["moves"], 1);
+        assert_eq!(value["summary"]["move_fallbacks"], 1);
+        assert_eq!(value["summary"]["changes"], true);
+        let action = &value["actions"]["moves"][0];
+        assert_eq!(action["steps"], "move-then-rename");
+        assert_eq!(action["intermediate_remote_path"], "/share/root/b/x.bin");
+        assert_eq!(action["proof"], "md5");
+        assert_eq!(action["content_md5"], "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c");
+        assert_eq!(action["source_snapshot_guard"]["content_md5"], Value::Null);
+        assert_eq!(
+            value["move_fallbacks"],
+            json!([{"relative": "c/new.bin", "from_relative": "c/old.bin", "cause": "content-differs"}])
+        );
+        assert_eq!(
+            value["move_sources_kept"][0]["cause"],
+            "move-fell-back-delete-next-run"
+        );
+
+        let records = plan_ndjson_values(&plan);
+        assert_eq!(records[0]["moves"], 1);
+        assert_eq!(records[0]["move_fallbacks"], 1);
+        assert_eq!(records[1]["action"], "move-remote-content");
+        assert_eq!(records[1]["schema"], "sdsync.plan-action.v1");
+        assert_eq!(records[1]["to_remote_path"], "/share/root/b/y.bin");
+
+        let mut human_output = resolved_output(cli::OutputFormat::Human);
+        human_output.verbosity = 1;
+        let planned = rendered_human(sync_output(
+            &plan,
+            None,
+            Duration::ZERO,
+            &human_output,
+            true,
+        ));
+        assert!(
+            planned.contains("1 rename(s) or move(s) are carried on the NAS"),
+            "{planned}"
+        );
+        assert!(
+            planned.contains(
+                "MOVE   /share/root/a/x.bin -> /share/root/b/y.bin (9 B, move-then-rename"
+            ),
+            "{planned}"
+        );
+        assert!(
+            planned.contains("MOVE-FALLBACK c/new.bin: uploaded, no NAS file of its size has its content (content-differs; candidate c/old.bin)"),
+            "{planned}"
+        );
+        assert!(
+            planned.contains("KEPT-SOURCE /share/root/d/kept.bin: kept for the next mirror run, which deletes it (move-fell-back-delete-next-run)"),
+            "{planned}"
+        );
+
+        let completion = SyncCompletion {
+            report: ExecutionReport {
+                moved: 2,
+                uploaded: 1,
+                move_fallbacks: vec![plan::MoveFallback {
+                    relative: "e/new.bin".to_owned(),
+                    from_relative: Some("e/old.bin".to_owned()),
+                    cause: plan::MoveFallbackCause::SourceChanged,
+                }],
+                move_sources_kept: vec!["e/old.bin".to_owned()],
+                ..ExecutionReport::default()
+            },
+            ..SyncCompletion::default()
+        }
+        .with_plan_moves(&plan);
+        assert_eq!(completion.move_fallbacks(), 2);
+        assert_eq!(
+            completion.move_sources_kept().collect::<Vec<_>>(),
+            ["d/kept.bin", "e/old.bin"]
+        );
+        let result = execution_value(&completion, Duration::from_millis(3));
+        assert_eq!(result["changed"], true);
+        assert_eq!(result["moved"], 2);
+        assert_eq!(result["move_fallbacks"], 2);
+        assert_eq!(
+            result["move_sources_kept"],
+            json!([
+                {"path": "d/kept.bin", "cause": "move-fell-back-delete-next-run"},
+                {"path": "e/old.bin", "cause": "move-fell-back-delete-next-run"},
+            ])
+        );
+        let completed = rendered_human(sync_output(
+            &plan,
+            Some(&completion),
+            Duration::from_millis(3),
+            &human_output,
+            false,
+        ));
+        assert!(
+            completed
+                .contains("2 rename(s) or move(s) were carried on the NAS instead of uploaded."),
+            "{completed}"
+        );
+        assert!(
+            completed.contains("2 renamed or moved file(s) were uploaded instead"),
+            "{completed}"
+        );
+        assert!(
+            completed.contains("2 move source(s) were kept on the NAS for the next mirror run"),
+            "{completed}"
+        );
+    }
+
     #[test]
     fn rich_plan_values_preserve_every_action_snapshot_and_fallback_guard() {
         let plan = rich_plan();
