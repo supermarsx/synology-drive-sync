@@ -273,6 +273,7 @@
             "run.partial",
             "entry.skipped",
             "entry.deferred",
+            "entry.move_fallback",
             "result_record.failed",
             "reconcile.evidence",
             "reconcile.carry_canary_mismatch",
@@ -358,7 +359,18 @@
         "entropy_unavailable",
         "deposit_journal_unavailable",
         "deposit_not_atomic_unavailable",
-        "deposit_recovery"
+        "deposit_recovery",
+        "move_content_differs",
+        "move_md5_unavailable",
+        "move_proof_budget",
+        "move_rename_unsupported",
+        "move_intermediate_taken",
+        "move_candidate_taken",
+        "move_comma_ambiguous",
+        "move_old_name_back",
+        "move_source_changed",
+        "move_failed",
+        "move_fell_back_delete_next_run"
       ]
     },
     "buildIdentity": {
@@ -697,6 +709,8 @@
         "upload_bytes",
         "server_copy_fallback_bytes",
         "server_copies",
+        "moves",
+        "move_fallbacks",
         "directories",
         "deletions",
         "renames",
@@ -709,6 +723,14 @@
         "upload_bytes": { "$ref": "#/$defs/nonNegativeInteger" },
         "server_copy_fallback_bytes": { "$ref": "#/$defs/nonNegativeInteger" },
         "server_copies": { "$ref": "#/$defs/nonNegativeInteger" },
+        "moves": {
+          "description": "Local renames and moves this plan carries on the NAS (File Station Rename or CopyMove), proven by the NAS file's server-side MD5, instead of uploading them. Never deletions.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "move_fallbacks": {
+          "description": "New local files that had a move candidate and are uploaded instead, each named in the plan's `move_fallbacks` with its cause.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
         "directories": { "$ref": "#/$defs/nonNegativeInteger" },
         "deletions": { "$ref": "#/$defs/nonNegativeInteger" },
         "renames": {
@@ -775,6 +797,73 @@
         "verified_upload_fallback": { "const": "only-before-copy-task-start" }
       }
     },
+    "movePlanAction": {
+      "type": "object",
+      "description": "A local rename or move carried on the NAS instead of an upload. `steps` is `rename` (the same folder, one File Station Rename), `move` (another folder, the same name, one CopyMove with remove_src) or `move-then-rename` (another folder and a new name: the CopyMove to `intermediate_remote_path`, the old name in the new folder, then the Rename). Proven by the NAS file's server-side MD5 (`proof` `md5`, or `strong` when every digest was compared); nothing is downloaded. Never a deletion. Every failure before bytes move uploads the file instead, named in the result.",
+      "additionalProperties": false,
+      "required": [
+        "from_relative",
+        "from_remote_path",
+        "to_relative",
+        "to_remote_path",
+        "expected_size",
+        "content_md5",
+        "steps",
+        "intermediate_remote_path",
+        "proof",
+        "tier",
+        "source_snapshot_guard",
+        "verified_upload_fallback"
+      ],
+      "properties": {
+        "from_relative": { "$ref": "#/$defs/relativePath" },
+        "from_remote_path": { "$ref": "#/$defs/remotePath" },
+        "to_relative": { "$ref": "#/$defs/relativePath" },
+        "to_remote_path": { "$ref": "#/$defs/remotePath" },
+        "expected_size": { "$ref": "#/$defs/nonNegativeInteger" },
+        "content_md5": { "$ref": "#/$defs/contentMd5" },
+        "steps": { "enum": ["rename", "move", "move-then-rename"] },
+        "intermediate_remote_path": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/remotePath" }]
+        },
+        "proof": { "enum": ["md5", "strong"] },
+        "tier": { "$ref": "#/$defs/moveTier" },
+        "source_snapshot_guard": { "$ref": "#/$defs/remoteSnapshot" },
+        "verified_upload_fallback": { "const": "only-before-bytes-move" }
+      }
+    },
+    "moveTier": {
+      "description": "What tied a move's new local file to the NAS file it carried, beyond their content (the proof is always the NAS file's server-side MD5). `rename-identity`: the verified-pair index recorded the NAS file's local copy at its old name, which is gone, and the new file is that very file (the same device and inode, size and modification time). `copy-then-delete`: the same record, and the new file, another inode, has its size and modification time to the second. `content`: content alone, only on a run that deletes remote-only files. Without `--delete` only the first two move a file, so a NAS file that was already remote-only is never renamed away.",
+      "enum": ["rename-identity", "copy-then-delete", "content"]
+    },
+    "movesDeclined": {
+      "description": "New local files uploaded rather than moved, counted by cause (every cause present). `local-twin-present`: a file the source still holds has its content on the NAS, a deliberate duplicate. `archived-remote-only`: the remote-only files of its size were already remote-only before the last run (archives). `fresh-copy`: one lost its local copy since the last run, but the new file is another inode with another time. `remote-changed-since-verified`: such a file changed on the NAS since the index verified it. `no-rename-evidence`: the verified-pair index is off or unusable, so nothing is moved without `--delete`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["local-twin-present", "archived-remote-only", "fresh-copy", "remote-changed-since-verified", "no-rename-evidence"],
+      "properties": {
+        "local-twin-present": { "$ref": "#/$defs/nonNegativeInteger" },
+        "archived-remote-only": { "$ref": "#/$defs/nonNegativeInteger" },
+        "fresh-copy": { "$ref": "#/$defs/nonNegativeInteger" },
+        "remote-changed-since-verified": { "$ref": "#/$defs/nonNegativeInteger" },
+        "no-rename-evidence": { "$ref": "#/$defs/nonNegativeInteger" }
+      }
+    },
+    "moveFallbackCause": {
+      "description": "Why a renamed or moved file was uploaded instead of carried on the NAS. `content-differs`: no NAS file of its size has its content. `md5-unavailable`: the NAS gave no MD5 for a candidate. `move-proof-budget`: the run's move-proof MD5 budget was spent. `rename-unsupported`: this DSM lacks the File Station API the move needs. `intermediate-taken`: the old name in the new folder, which a move to a new folder and name passes through, is taken. `candidate-taken`: every NAS file proven equal was carried to another file. `comma-ambiguous`: a comma in a NAS path of the move makes it unsafe. Only at execution: `old-name-back` (the old name exists locally again), `source-changed` (the NAS file changed after planning), `move-failed` (File Station did not carry it).",
+      "enum": [
+        "content-differs",
+        "md5-unavailable",
+        "move-proof-budget",
+        "rename-unsupported",
+        "intermediate-taken",
+        "candidate-taken",
+        "comma-ambiguous",
+        "old-name-back",
+        "source-changed",
+        "move-failed"
+      ]
+    },
     "uploadPlanAction": {
       "type": "object",
       "additionalProperties": false,
@@ -802,9 +891,38 @@
     "plan": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["summary", "actions", "skipped", "link_guard_unchecked"],
+      "required": ["summary", "actions", "skipped", "link_guard_unchecked", "move_fallbacks", "move_sources_kept", "moves_declined"],
       "properties": {
         "summary": { "$ref": "#/$defs/planSummary" },
+        "move_fallbacks": {
+          "description": "New local files that had a move candidate and are uploaded instead, and why. Each is also an `entry.move_fallback` record. `from_relative` is the best-ranked NAS file the move would have carried (for `md5-unavailable`, the one whose MD5 could not be had), or `null`.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["relative", "from_relative", "cause"],
+            "properties": {
+              "relative": { "$ref": "#/$defs/relativePath" },
+              "from_relative": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/relativePath" }] },
+              "cause": { "$ref": "#/$defs/moveFallbackCause" }
+            }
+          }
+        },
+        "moves_declined": { "$ref": "#/$defs/movesDeclined" },
+        "move_sources_kept": {
+          "description": "NAS files a mirror plan keeps instead of deleting, because a move planned from them fell back to an upload: nothing was downloaded to guard their deletion in this run. The next mirror run deletes them under the usual guard.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["relative", "remote_path", "cause"],
+            "properties": {
+              "relative": { "$ref": "#/$defs/relativePath" },
+              "remote_path": { "$ref": "#/$defs/remotePath" },
+              "cause": { "const": "move-fell-back-delete-next-run" }
+            }
+          }
+        },
         "pair_index": { "$ref": "#/$defs/pairIndex" },
         "link_guard_unchecked": {
           "description": "NAS folders this run listed, or passed through on the way to its scope, for which the NAS reported no real path, so a NAS link among their entries could not be told from a folder and is synced and deleted through like one. 0 means the link guard ran everywhere it was needed. A lasting, user-fixable warning: it never changes the outcome or the exit code.",
@@ -840,7 +958,7 @@
         "actions": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["pre_deletes", "creates", "copies", "uploads", "post_deletes", "renames"],
+          "required": ["pre_deletes", "creates", "moves", "copies", "uploads", "post_deletes", "renames"],
           "properties": {
             "pre_deletes": {
               "type": "array",
@@ -849,6 +967,10 @@
             "creates": {
               "type": "array",
               "items": { "$ref": "#/$defs/createPlanAction" }
+            },
+            "moves": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/movePlanAction" }
             },
             "copies": {
               "type": "array",
@@ -882,6 +1004,11 @@
         "directories_created",
         "deleted",
         "renamed",
+        "moved",
+        "moved_by_tier",
+        "move_fallbacks",
+        "move_sources_kept",
+        "moves_declined",
         "deletes_skipped",
         "kept_deletes_uploaded",
         "changed_during_run",
@@ -907,6 +1034,39 @@
         "renamed": {
           "description": "Case-only renames made with File Station Rename.",
           "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "moved": {
+          "description": "Local renames and moves carried on the NAS (File Station Rename or CopyMove) instead of uploaded. Nothing crossed the wire; never a deletion.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "moved_by_tier": {
+          "description": "The moves in `moved`, by what tied each new file to its NAS file.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rename-identity", "copy-then-delete", "content"],
+          "properties": {
+            "rename-identity": { "$ref": "#/$defs/nonNegativeInteger" },
+            "copy-then-delete": { "$ref": "#/$defs/nonNegativeInteger" },
+            "content": { "$ref": "#/$defs/nonNegativeInteger" }
+          }
+        },
+        "moves_declined": { "$ref": "#/$defs/movesDeclined" },
+        "move_fallbacks": {
+          "description": "Renamed or moved files uploaded instead of carried on the NAS, at planning (the plan's `move_fallbacks`) or at execution. Each is an `entry.move_fallback` record with its path and cause. Counted in `uploaded` when the upload took.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "move_sources_kept": {
+          "description": "NAS files a mirror run kept instead of deleting, because a move planned from them did not happen and the file was uploaded instead. The next mirror run deletes them under the usual guard. Each is an `entry.move_fallback` record with reason `move_fell_back_delete_next_run`. A notice: it does not change the outcome.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "cause"],
+            "properties": {
+              "path": { "$ref": "#/$defs/relativePath" },
+              "cause": { "const": "move-fell-back-delete-next-run" }
+            }
+          }
         },
         "deletes_skipped": {
           "description": "Planned mirror deletions kept rather than performed: the local path exists again, or a kept deletion beneath a directory left it non-empty.",
@@ -938,7 +1098,7 @@
           "$ref": "#/$defs/nonNegativeInteger"
         },
         "mtime_not_kept": {
-          "description": "Destinations this run wrote (uploads, server copies) whose modification time the NAS did not keep: the remote second is neither the source's milliseconds floored nor rounded to the nearest second. Their content was verified; a metadata comparison will report them as changed.",
+          "description": "Destinations this run wrote (uploads, server copies) whose modification time the NAS did not keep: the remote second is neither the source's milliseconds floored nor rounded to the nearest second. Also every move whose destination does not carry its source's modification time. Their content was verified; a metadata comparison will report them as changed.",
           "$ref": "#/$defs/nonNegativeInteger"
         },
         "skipped": {
@@ -1210,6 +1370,8 @@
         "upload_bytes",
         "server_copy_fallback_bytes",
         "server_copies",
+        "moves",
+        "move_fallbacks",
         "directories",
         "deletions",
         "renames",
@@ -1229,6 +1391,14 @@
         "upload_bytes": { "$ref": "#/$defs/nonNegativeInteger" },
         "server_copy_fallback_bytes": { "$ref": "#/$defs/nonNegativeInteger" },
         "server_copies": { "$ref": "#/$defs/nonNegativeInteger" },
+        "moves": {
+          "description": "Local renames and moves this plan carries on the NAS (File Station Rename or CopyMove), proven by the NAS file's server-side MD5, instead of uploading them. Never deletions.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
+        "move_fallbacks": {
+          "description": "New local files that had a move candidate and are uploaded instead, each named in the plan's `move_fallbacks` with its cause.",
+          "$ref": "#/$defs/nonNegativeInteger"
+        },
         "directories": { "$ref": "#/$defs/nonNegativeInteger" },
         "deletions": { "$ref": "#/$defs/nonNegativeInteger" },
         "renames": {
@@ -1338,6 +1508,44 @@
         "verified_upload_fallback": { "const": "only-before-copy-task-start" }
       }
     },
+    "ndjsonMoveAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "action",
+        "from_relative",
+        "from_remote_path",
+        "to_relative",
+        "to_remote_path",
+        "expected_size",
+        "content_md5",
+        "steps",
+        "intermediate_remote_path",
+        "proof",
+        "tier",
+        "source_snapshot_guard",
+        "verified_upload_fallback"
+      ],
+      "properties": {
+        "schema": { "const": "sdsync.plan-action.v1" },
+        "action": { "const": "move-remote-content" },
+        "from_relative": { "$ref": "#/$defs/relativePath" },
+        "from_remote_path": { "$ref": "#/$defs/remotePath" },
+        "to_relative": { "$ref": "#/$defs/relativePath" },
+        "to_remote_path": { "$ref": "#/$defs/remotePath" },
+        "expected_size": { "$ref": "#/$defs/nonNegativeInteger" },
+        "content_md5": { "$ref": "#/$defs/contentMd5" },
+        "steps": { "enum": ["rename", "move", "move-then-rename"] },
+        "intermediate_remote_path": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/remotePath" }]
+        },
+        "proof": { "enum": ["md5", "strong"] },
+        "tier": { "$ref": "#/$defs/moveTier" },
+        "source_snapshot_guard": { "$ref": "#/$defs/remoteSnapshot" },
+        "verified_upload_fallback": { "const": "only-before-bytes-move" }
+      }
+    },
     "ndjsonRenameAction": {
       "type": "object",
       "additionalProperties": false,
@@ -1356,6 +1564,7 @@
         { "$ref": "#/$defs/ndjsonPreDeleteAction" },
         { "$ref": "#/$defs/ndjsonPostDeleteAction" },
         { "$ref": "#/$defs/ndjsonCreateAction" },
+        { "$ref": "#/$defs/ndjsonMoveAction" },
         { "$ref": "#/$defs/ndjsonCopyAction" },
         { "$ref": "#/$defs/ndjsonUploadAction" },
         { "$ref": "#/$defs/ndjsonRenameAction" }

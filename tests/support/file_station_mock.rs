@@ -180,6 +180,10 @@ struct ServerState {
     /// NAS-side content edits to make when the first request for an operation arrives:
     /// `(operation, path, contents, keep_ctime)`. `keep_ctime` is a change no listing fact shows.
     remote_edits_on: Vec<(String, String, Vec<u8>, bool)>,
+    /// NAS-side writes to make when the first request for an operation arrives:
+    /// `(operation, path, contents, mtime_seconds)`. A file another writer puts there mid-run,
+    /// replacing whatever was at the path.
+    remote_writes_on: Vec<(String, String, Vec<u8>, i64)>,
     /// Folders whose `List.list` DSM refuses with a code, the way an ACL that denies this account
     /// a sub-folder looks: the folder is still listed in its parent, and listing it is refused.
     refused_listings: BTreeMap<String, i64>,
@@ -357,6 +361,7 @@ impl MockFileStation {
             misreport_real_paths: false,
             request_hooks: Vec::new(),
             remote_edits_on: Vec::new(),
+            remote_writes_on: Vec::new(),
             refused_listings: BTreeMap::new(),
             vanish_after_listing: None,
             expire_every: None,
@@ -493,6 +498,28 @@ impl MockFileStation {
                 path.to_owned(),
                 contents.to_vec(),
                 keep_ctime,
+            ));
+    }
+
+    /// When the first `operation` request arrives, write `path` as a second writer would: a new
+    /// file there, or a replacement of the one there, with `contents` and `mtime_seconds`.
+    #[allow(dead_code)]
+    pub fn write_file_on_next(
+        &self,
+        operation: &str,
+        path: &str,
+        contents: &[u8],
+        mtime_seconds: i64,
+    ) {
+        self.state
+            .lock()
+            .expect("mock state lock")
+            .remote_writes_on
+            .push((
+                operation.to_owned(),
+                path.to_owned(),
+                contents.to_vec(),
+                mtime_seconds,
             ));
     }
 
@@ -1236,6 +1263,16 @@ fn handle_connection(
             if !keep_ctime {
                 file.ctime_seconds = mock_now_seconds();
             }
+        }
+        while let Some(index) = state
+            .remote_writes_on
+            .iter()
+            .position(|(trigger, ..)| *trigger == operation)
+        {
+            let (_, path, contents, mtime_seconds) = state.remote_writes_on.remove(index);
+            state
+                .files
+                .insert(path, FileNode::written(contents, mtime_seconds));
         }
         let captured_path = captured.request_path.clone();
         state.requests.push(captured);

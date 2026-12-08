@@ -160,6 +160,10 @@ pub enum EventCode {
     EntrySkipped,
     /// One entry was left for the next run on purpose.
     EntryDeferred,
+    /// A local rename or move was not carried on the NAS: its new file was uploaded instead, or a
+    /// mirror run kept the source of such a move for its next run. `path` names the entry and
+    /// `reason` the cause (`move_*`).
+    EntryMoveFallback,
     /// The `--result-record` file a supervisor reads could not be written.
     ResultRecordFailed,
     /// How post-run reconciliation proved content: `operations` pairs carried from the plan
@@ -209,7 +213,7 @@ impl EventCode {
     /// Exhaustive by construction: a new variant that is not listed here fails
     /// `every_event_code_has_a_stable_machine_and_human_name`, so no code can ship without a
     /// stable machine name and human message.
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::RunBuild,
         Self::RunStarted,
         Self::RunCompleted,
@@ -243,6 +247,7 @@ impl EventCode {
         Self::RunPartial,
         Self::EntrySkipped,
         Self::EntryDeferred,
+        Self::EntryMoveFallback,
         Self::ResultRecordFailed,
         Self::ReconcileEvidence,
         Self::ReconcileCarryCanaryMismatch,
@@ -297,6 +302,7 @@ impl EventCode {
             Self::RunPartial => "run.partial",
             Self::EntrySkipped => "entry.skipped",
             Self::EntryDeferred => "entry.deferred",
+            Self::EntryMoveFallback => "entry.move_fallback",
             Self::ResultRecordFailed => "result_record.failed",
             Self::ReconcileEvidence => "reconcile.evidence",
             Self::ReconcileCarryCanaryMismatch => "reconcile.carry_canary_mismatch",
@@ -355,6 +361,9 @@ impl EventCode {
             Self::RunPartial => "sync run completed with entries left for the next run",
             Self::EntrySkipped => "entry skipped",
             Self::EntryDeferred => "entry deferred",
+            Self::EntryMoveFallback => {
+                "a rename or move was uploaded instead of carried on the NAS"
+            }
             Self::ResultRecordFailed => "result record could not be written",
             Self::ReconcileEvidence => "reconciliation evidence",
             Self::ReconcileCarryCanaryMismatch => {
@@ -458,11 +467,35 @@ pub enum EventReason {
     /// What the atomic deposit did or could not do for one NAS entry (`deposit.recovered`,
     /// `deposit.warning`); the result record's `deposit.issues` names the exact condition.
     DepositRecovery,
+    // Why a rename or move was not carried on the NAS (`entry.move_fallback`), one per cause of
+    // [`crate::plan::MoveFallbackCause`], and the kept source of a mirror run.
+    /// No NAS file of the new file's size has its content.
+    MoveContentDiffers,
+    /// No MD5 could be had to prove a candidate equal.
+    MoveMd5Unavailable,
+    /// The run's move-proof MD5 budget was spent.
+    MoveProofBudget,
+    /// This DSM lacks the File Station API the move needs.
+    MoveRenameUnsupported,
+    /// The name a move to another folder and a new name passes through is taken.
+    MoveIntermediateTaken,
+    /// Every NAS file proven equal was carried to another new file.
+    MoveCandidateTaken,
+    /// A comma in a NAS path of the move makes it unsafe (NAS question N1).
+    MoveCommaAmbiguous,
+    /// The old name exists locally again.
+    MoveOldNameBack,
+    /// The NAS file changed after planning.
+    MoveSourceChanged,
+    /// File Station did not carry the move.
+    MoveFailed,
+    /// A mirror run kept the source of a move that fell back; its next run deletes it.
+    MoveFellBackDeleteNextRun,
 }
 
 impl EventReason {
     /// Every reason, so the published vocabulary can be checked against this enum.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 55] = [
         Self::Authentication,
         Self::Network,
         Self::HttpStatus,
@@ -507,6 +540,17 @@ impl EventReason {
         Self::DepositJournalUnavailable,
         Self::DepositNotAtomicUnavailable,
         Self::DepositRecovery,
+        Self::MoveContentDiffers,
+        Self::MoveMd5Unavailable,
+        Self::MoveProofBudget,
+        Self::MoveRenameUnsupported,
+        Self::MoveIntermediateTaken,
+        Self::MoveCandidateTaken,
+        Self::MoveCommaAmbiguous,
+        Self::MoveOldNameBack,
+        Self::MoveSourceChanged,
+        Self::MoveFailed,
+        Self::MoveFellBackDeleteNextRun,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -555,6 +599,34 @@ impl EventReason {
             Self::DepositJournalUnavailable => "deposit_journal_unavailable",
             Self::DepositNotAtomicUnavailable => "deposit_not_atomic_unavailable",
             Self::DepositRecovery => "deposit_recovery",
+            Self::MoveContentDiffers => "move_content_differs",
+            Self::MoveMd5Unavailable => "move_md5_unavailable",
+            Self::MoveProofBudget => "move_proof_budget",
+            Self::MoveRenameUnsupported => "move_rename_unsupported",
+            Self::MoveIntermediateTaken => "move_intermediate_taken",
+            Self::MoveCandidateTaken => "move_candidate_taken",
+            Self::MoveCommaAmbiguous => "move_comma_ambiguous",
+            Self::MoveOldNameBack => "move_old_name_back",
+            Self::MoveSourceChanged => "move_source_changed",
+            Self::MoveFailed => "move_failed",
+            Self::MoveFellBackDeleteNextRun => "move_fell_back_delete_next_run",
+        }
+    }
+
+    /// The reason an `entry.move_fallback` names for a move's fallback cause.
+    pub fn of_move_fallback(cause: crate::plan::MoveFallbackCause) -> Self {
+        use crate::plan::MoveFallbackCause;
+        match cause {
+            MoveFallbackCause::ContentDiffers => Self::MoveContentDiffers,
+            MoveFallbackCause::Md5Unavailable => Self::MoveMd5Unavailable,
+            MoveFallbackCause::ProofBudget => Self::MoveProofBudget,
+            MoveFallbackCause::RenameUnsupported => Self::MoveRenameUnsupported,
+            MoveFallbackCause::IntermediateTaken => Self::MoveIntermediateTaken,
+            MoveFallbackCause::CandidateTaken => Self::MoveCandidateTaken,
+            MoveFallbackCause::CommaAmbiguous => Self::MoveCommaAmbiguous,
+            MoveFallbackCause::OldNameBack => Self::MoveOldNameBack,
+            MoveFallbackCause::SourceChanged => Self::MoveSourceChanged,
+            MoveFallbackCause::MoveFailed => Self::MoveFailed,
         }
     }
 
@@ -4275,5 +4347,32 @@ mod tests {
             "sdsync-observability-{label}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    /// Every move fallback cause has its own `entry.move_fallback` reason, in the `move_` family.
+    #[test]
+    fn every_move_fallback_cause_has_its_own_event_reason() {
+        let reasons = crate::plan::MoveFallbackCause::ALL
+            .iter()
+            .map(|cause| EventReason::of_move_fallback(*cause))
+            .collect::<Vec<_>>();
+        let names = reasons
+            .iter()
+            .map(|reason| reason.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), crate::plan::MoveFallbackCause::ALL.len());
+        for (cause, reason) in crate::plan::MoveFallbackCause::ALL.iter().zip(&reasons) {
+            assert_eq!(
+                reason.as_str(),
+                format!(
+                    "move_{}",
+                    cause.as_str().trim_start_matches("move-").replace('-', "_")
+                ),
+                "{cause}"
+            );
+            assert!(EventReason::ALL.contains(reason));
+        }
+        assert!(EventReason::ALL.contains(&EventReason::MoveFellBackDeleteNextRun));
+        assert_eq!(EventCode::EntryMoveFallback.as_str(), "entry.move_fallback");
     }
 }

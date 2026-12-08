@@ -159,6 +159,19 @@ than aborting.
 To sync a skipped placeholder, hydrate it first (for example, force a full local copy through the
 tiering client) or leave it out with `.sdsyncignore`/`--exclude` to silence the report.
 
+### Renamed and moved files
+
+A file renamed or moved in the source is carried on the NAS: the NAS file is moved to the new name
+(one `Rename` in the same folder, one `CopyMove` to another folder), nothing is uploaded, and the old
+name does not stay behind. File Station's server-side MD5 proves the content; without `--delete`, the
+verified-pair index (`--pair-index`) must also show the old name's local copy was renamed (the same
+inode) or copied and deleted keeping its time, so a file that was already remote-only is never renamed
+away. The index needs a Unix source (an SMB share mounted on Linux, the DSM package): on Windows,
+renamed files are uploaded unless the run deletes. A move is never counted as a deletion. A renamed
+folder is carried file by file, and without `--delete` its emptied old folder stays. See
+[Comparison, exclusions, and deletion](configuration/safety.md#renames-and-moves). Case-only renames
+follow their own rules, below.
+
 ### Case and Unicode-normalisation names
 
 Windows and macOS treat names that differ only by case, or by Unicode normalisation form (NFC and

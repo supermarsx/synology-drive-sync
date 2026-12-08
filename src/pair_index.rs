@@ -544,6 +544,49 @@ impl IndexSession {
         self.broken
     }
 
+    /// The records of the local twins of remote-only NAS files: `wanted` pairs each file's remote
+    /// relative with its local spelling ([`crate::plan::rename_evidence_wanted`]).
+    ///
+    /// The evidence that a remote-only file was renamed or moved away this window, rather than
+    /// archived: the index is keyed by local path and drops a record whose file is gone only when
+    /// a run commits, so the run that first sees a rename finds the old name's record. A selector,
+    /// never a proof: nothing here is served as a digest. Read once, before the digest pass, with
+    /// the read window closed again after it. An index that was retired, set aside or refreshed,
+    /// or that fails to read, gives no evidence (`available` false): no record of it is trusted.
+    pub fn rename_evidence(&mut self, wanted: &[(String, String)]) -> crate::plan::RenameEvidence {
+        if self.broken || self.clear {
+            return crate::plan::RenameEvidence::default();
+        }
+        let mut records = BTreeMap::new();
+        for (remote_relative, local_relative) in wanted {
+            let stored = match self.backend.get(local_relative) {
+                Ok(Some(stored)) => stored,
+                Ok(None) => continue,
+                Err(issue) => {
+                    self.mark_broken(issue);
+                    return crate::plan::RenameEvidence::default();
+                }
+            };
+            // Recorded for this pairing of the two spellings, and no other.
+            let spelling_matches = match &stored.remote_spelling {
+                Some(spelling) => spelling == remote_relative,
+                None => local_relative == remote_relative,
+            };
+            if spelling_matches {
+                records.insert(remote_relative.clone(), twin_record(&stored.record));
+            }
+        }
+        self.backend.finish_reads();
+        if self.backend.take_discarded() {
+            self.discard_evidence();
+            return crate::plan::RenameEvidence::default();
+        }
+        crate::plan::RenameEvidence {
+            available: true,
+            records,
+        }
+    }
+
     /// No serving this run, with the reason named (`pair-index-link-guard-unchecked`).
     pub fn suspend_serving(&mut self, issue: IndexIssue) {
         self.serving = false;
@@ -1147,6 +1190,19 @@ impl EvidenceSource for IndexSession {
 }
 
 /// Which bound field differs, named.
+/// What a stored pair says about its local twin and its NAS file, for rename evidence.
+fn twin_record(record: &PairRecord) -> crate::plan::TwinRecord {
+    crate::plan::TwinRecord {
+        size: record.size,
+        local_mtime_ns: record.local_mtime_ns,
+        device: record.device,
+        inode: record.inode,
+        remote_mtime: record.remote_mtime,
+        remote_ctime: record.remote_ctime,
+        remote_crtime: record.remote_crtime,
+    }
+}
+
 fn binding_mismatch(stored: &Binding, current: &Binding) -> Option<String> {
     let differs = |field: &str, was: &str, now: &str| {
         Some(format!(

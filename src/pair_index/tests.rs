@@ -1178,3 +1178,76 @@ fn evidence_set_aside_mid_read_serves_nothing_and_the_commit_starts_from_empty()
     assert_eq!(report.state, IndexState::Cold);
     assert_eq!(shared.borrow().commits, 1);
 }
+
+/// Rename evidence: the record at a remote-only file's local spelling, read for the planner, and
+/// only from an index bound to this source and sound.
+#[test]
+fn rename_evidence_reads_the_record_of_a_vanished_twin_and_nothing_else() {
+    let index = proven(&[("old.jpg", facts()), ("kept.jpg", facts())]);
+    let mut session = IndexSession::open(Box::new(index), binding(), options(0), at(NOW));
+    let evidence = session.rename_evidence(&[
+        ("old.jpg".to_owned(), "old.jpg".to_owned()),
+        ("archived.jpg".to_owned(), "archived.jpg".to_owned()),
+        // Recorded under another pairing of the spellings: not this file's twin.
+        ("OLD.jpg".to_owned(), "old.jpg".to_owned()),
+    ]);
+    assert!(evidence.available);
+    assert_eq!(
+        evidence
+            .records
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["old.jpg"]
+    );
+    let record = evidence.records["old.jpg"];
+    assert_eq!(record.inode, facts().inode);
+    assert_eq!(record.local_mtime_ns, facts().mtime_ns);
+    assert_eq!(record.remote_mtime, facts().remote_mtime);
+    assert_eq!(record.remote_crtime, facts().remote_crtime);
+
+    // A refreshed (or retired) index gives no evidence at all.
+    let mut refreshed = IndexSession::open(
+        Box::new(proven(&[("old.jpg", facts())])),
+        binding(),
+        IndexOptions {
+            refresh: true,
+            ..options(0)
+        },
+        at(NOW),
+    );
+    assert!(
+        !refreshed
+            .rename_evidence(&[("old.jpg".to_owned(), "old.jpg".to_owned())])
+            .available
+    );
+
+    // A read that fails gives none, and the index is not used further this run.
+    struct Unreadable;
+    impl PairIndex for Unreadable {
+        fn meta(&mut self) -> Result<Option<IndexMeta>, IndexIssue> {
+            Ok(None)
+        }
+        fn get(&mut self, _: &str) -> Result<Option<StoredPair>, IndexIssue> {
+            Err(IndexIssue::warning(
+                "pair-index-corrupt",
+                "/cache/pairs/photos.redb",
+                "a page did not decode",
+            ))
+        }
+        fn for_each_key(&mut self, _: &mut dyn FnMut(&str)) -> Result<(), IndexIssue> {
+            Ok(())
+        }
+        fn commit(&mut self, _: IndexCommit) -> Result<(), IndexIssue> {
+            Ok(())
+        }
+    }
+    let mut broken = IndexSession::open(Box::new(Unreadable), binding(), options(0), at(NOW));
+    assert!(
+        !broken
+            .rename_evidence(&[("old.jpg".to_owned(), "old.jpg".to_owned())])
+            .available
+    );
+    assert!(broken.is_broken());
+    assert!(!broken.rename_evidence(&[]).available);
+}

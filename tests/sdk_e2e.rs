@@ -656,6 +656,8 @@ fn a_copy_fallback_is_counted_in_the_sdk_outcome() {
 
     let execution = outcome.execution().expect("executed");
     assert_eq!(execution.copy_fallbacks(), 1, "{execution:?}");
+    // The SDK keeps no verified-pair index: without deletion no remote-only file is moved.
+    assert_eq!(execution.moved(), 0, "{execution:?}");
     assert_eq!(
         server.file_contents("/team/sdk/new/item.bin"),
         Some(copy_payload(b"copy-me-on-nas"))
@@ -751,6 +753,116 @@ fn a_case_only_rename_is_visible_in_the_previewed_plan() {
             .iter()
             .all(|request| request.operation() != "SYNO.FileStation.Rename.rename"),
         "a preview renames nothing"
+    );
+}
+
+/// A mirror previews a local rename as a move of the NAS file and carries it by one Rename; the
+/// outcome counts it, and each one is reported as a mutation. Without deletion the SDK, which keeps
+/// no verified-pair index, cannot tell a rename from an archive and uploads instead, counted.
+#[test]
+fn a_rename_is_previewed_as_a_move_and_counted_in_the_sdk_outcome() {
+    let server = MockFileStation::start();
+    server.add_directory("/team/sdk");
+    let source = TestDir::new("sdk-move");
+    let local = source.write("renamed.txt", b"carried by the NAS");
+    let mtime = std::fs::metadata(&local)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    server.add_file("/team/sdk/original.txt", b"carried by the NAS", mtime);
+    let additive = SyncRequest::builder(server.base_url(), "e2e-user", source.path(), "/team/sdk")
+        .allow_http(true)
+        .deposit_journal(source.deposit_journal())
+        .comparison(Comparison::Content)
+        .build()
+        .expect("build SDK request");
+    let mut secrets = FixedSecrets::new();
+    let declined = Engine
+        .run(
+            &additive,
+            &mut secrets,
+            &CancellationToken::default(),
+            |_| PlanDecision::PreviewOnly,
+            |_| EventControl::Continue,
+        )
+        .expect("preview succeeds");
+    assert_eq!(declined.plan().moves(), 0);
+    assert_eq!(declined.plan().uploads(), 1);
+    assert_eq!(
+        declined.plan().moves_declined().get("no-rename-evidence"),
+        Some(&1)
+    );
+
+    let request = SyncRequest::builder(server.base_url(), "e2e-user", source.path(), "/team/sdk")
+        .allow_http(true)
+        .deposit_journal(source.deposit_journal())
+        .comparison(Comparison::Content)
+        .deletion(DeletionPolicy::bounded(100).expect("deletion policy"))
+        .build()
+        .expect("build SDK request");
+
+    let mut secrets = FixedSecrets::new();
+    let preview = Engine
+        .run(
+            &request,
+            &mut secrets,
+            &CancellationToken::default(),
+            |_| PlanDecision::PreviewOnly,
+            |_| EventControl::Continue,
+        )
+        .expect("preview succeeds");
+    let plan = preview.plan();
+    assert_eq!(plan.moves(), 1, "{plan:?}");
+    assert_eq!(plan.uploads(), 0, "{plan:?}");
+    assert!(plan.move_fallbacks().is_empty());
+    let change = plan
+        .changes()
+        .iter()
+        .find(|change| change.operation() == PlanOperation::MoveRemoteContent)
+        .expect("the move is listed among the changes");
+    assert_eq!(change.remote_path(), "/team/sdk/renamed.txt");
+    assert_eq!(change.source(), Some("/team/sdk/original.txt"));
+    assert_eq!(change.reason(), "rename (content)");
+    let document = serde_json::to_value(plan).expect("serialise plan");
+    assert_eq!(document["moves"], 1, "{document}");
+
+    let mutations = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&mutations);
+    let mut secrets = FixedSecrets::new();
+    let outcome = Engine
+        .run(
+            &request,
+            &mut secrets,
+            &CancellationToken::default(),
+            |_| PlanDecision::Apply,
+            move |event| {
+                if let SdkEvent::Mutation { mutation } = event {
+                    seen.lock().unwrap().push(mutation.clone());
+                }
+                EventControl::Continue
+            },
+        )
+        .expect("SDK run succeeds");
+    let execution = outcome.execution().expect("executed");
+    assert_eq!(execution.moved(), 1, "{execution:?}");
+    assert_eq!(execution.uploaded(), 0, "{execution:?}");
+    assert_eq!(execution.move_fallbacks(), 0);
+    assert_eq!(execution.move_sources_kept(), 0);
+    assert!(
+        mutations.lock().unwrap().iter().any(
+            |mutation| matches!(mutation, MutationEvent::Moved { to_remote_path, tier, .. }
+                if to_remote_path == "/team/sdk/renamed.txt" && *tier == "content")
+        ),
+        "{:?}",
+        mutations.lock().unwrap()
+    );
+    assert_eq!(server.file_contents("/team/sdk/original.txt"), None);
+    assert_eq!(
+        server.file_contents("/team/sdk/renamed.txt"),
+        Some(b"carried by the NAS".to_vec())
     );
 }
 

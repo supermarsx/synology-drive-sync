@@ -1819,6 +1819,15 @@ struct SyncCompletion {
     pair_index: Option<pair_index::IndexReport>,
     /// What the deposit did: its mode, what recovery settled, and every named condition.
     deposit: Option<DepositReport>,
+    /// New files the plan uploads although a move had a candidate, counted with the execution's
+    /// own fallbacks in the result's `move_fallbacks`. Each is an `entry.move_fallback`.
+    planned_move_fallbacks: usize,
+    /// Move sources the plan kept for the next mirror run, named in the result's
+    /// `move_sources_kept` with those the execution kept.
+    planned_move_sources_kept: Vec<String>,
+    /// Why the plan uploaded new files rather than moved them, one cause per file, counted in the
+    /// result's `moves_declined`.
+    planned_moves_declined: Vec<plan::MoveDeclineCause>,
 }
 
 /// How a run's reconciliation proved content: which mode, and what carried evidence did.
@@ -1837,6 +1846,36 @@ impl SyncCompletion {
             skipped,
             ..Self::default()
         }
+    }
+
+    /// What the plan decided about moves it did not make, for the result to count and name.
+    fn with_plan_moves(mut self, plan: &SyncPlan) -> Self {
+        self.planned_move_fallbacks = plan.move_fallbacks.len();
+        self.planned_move_sources_kept = plan
+            .move_sources_kept
+            .iter()
+            .map(|source| source.relative.clone())
+            .collect();
+        self.planned_moves_declined = plan
+            .moves_declined
+            .iter()
+            .map(|decline| decline.cause)
+            .collect();
+        self
+    }
+
+    /// Every move fallback of the run: the plan's and the execution's.
+    fn move_fallbacks(&self) -> usize {
+        self.planned_move_fallbacks
+            .saturating_add(self.report.move_fallbacks.len())
+    }
+
+    /// Every move source the run kept for the next mirror run, by relative.
+    fn move_sources_kept(&self) -> impl Iterator<Item = &str> {
+        self.planned_move_sources_kept
+            .iter()
+            .chain(&self.report.move_sources_kept)
+            .map(String::as_str)
     }
 
     /// Partial means something the next run is expected to pick up was left behind.
@@ -3137,7 +3176,20 @@ fn prepare_and_run_sync_reporting(
         })?;
 
         cancellation.phase("compare");
-        let run_options = run_plan_options(settings, server_copy, &scope);
+        let mut run_options =
+            run_plan_options(settings, server_copy, client.supports_rename(), &scope);
+        // Under `delete = false` only the index's record of a remote-only file's vanished local
+        // twin makes it a move source; without the index, nothing is moved there.
+        if let Some(session) = index_session.as_mut() {
+            run_options.rename_evidence = session.rename_evidence(&plan::rename_evidence_wanted(
+                &local,
+                &remote,
+                &rules,
+                run_options.delete,
+                run_options.compare,
+                &run_options.scope,
+            ));
+        }
         // A file that cannot be hashed, or whose remote digest File Station cannot produce, is left
         // out of both inventories and named, rather than failing the run. See
         // `sync::populate_plan_digests`.
@@ -3149,8 +3201,11 @@ fn prepare_and_run_sync_reporting(
             sync::DigestSelection {
                 compare: run_options.compare,
                 server_copy,
+                server_rename: run_options.server_rename,
                 delete: run_options.delete,
                 incomplete: &incomplete_directories,
+                scope: &run_options.scope,
+                rename_evidence: &run_options.rename_evidence,
             },
             index_session
                 .as_mut()
@@ -3211,13 +3266,14 @@ fn prepare_and_run_sync_reporting(
         // Every path left out is in the plan itself, so a `plan` that only reports what it would do
         // still names what it would not, and why.
         sync::record_deferrals_in_plan(&mut plan, &deferred);
+        note_moves_declined(&settings.output, &plan);
         let plan = plan;
         cancellation.check()?;
         log_event(
             logger.as_ref(),
             LogEvent::new(EventLogLevel::Info, EventCode::PlanReady).metrics(EventMetrics {
                 operations: operation_count(&plan),
-                files: (plan.uploads.len() + plan.copies.len()) as u64,
+                files: (plan.uploads.len() + plan.copies.len() + plan.moves.len()) as u64,
                 bytes: plan.upload_bytes,
                 ..EventMetrics::default()
             }),
@@ -3246,8 +3302,10 @@ fn prepare_and_run_sync_reporting(
                 || skipped > 0
                 || !incomplete_directories.is_empty()
                 || plan.link_guard_unchecked > 0
+                || !plan.move_sources_kept.is_empty()
             {
-                let mut completion = SyncCompletion::deferred_only(deferred, skipped);
+                let mut completion =
+                    SyncCompletion::deferred_only(deferred, skipped).with_plan_moves(plan);
                 completion.incomplete_listings = listing_names(&incomplete_directories);
                 completion.link_guard_unchecked = plan.link_guard_unchecked;
                 *completion_out = Some(completion);
@@ -3331,6 +3389,12 @@ fn prepare_and_run_sync_reporting(
                             ExecutionEvent::PathDeferred { .. } => None,
                             // Counted in the result's `renamed`, and named on the `-v` line below.
                             ExecutionEvent::Renamed { .. } => None,
+                            // Counted in the result's `moved`, and named on the `-v` line below.
+                            ExecutionEvent::Moved { .. } => None,
+                            // Each is an `entry.move_fallback` with its path and cause, logged with
+                            // the run's entries, and counted in the result.
+                            ExecutionEvent::MoveFallbackUploaded { .. }
+                            | ExecutionEvent::MoveSourceKept { .. } => None,
                         };
                         if let Some(code) = code
                             && let Some(logger) = &execution_logger
@@ -3339,6 +3403,23 @@ fn prepare_and_run_sync_reporting(
                                     operations: 1,
                                     ..EventMetrics::default()
                                 }),
+                            )
+                        {
+                            record_progress_failure(
+                                &execution_log_failure_for_report,
+                                error.to_string(),
+                            );
+                            cancellation_for_report.cancel();
+                        }
+                        // A server copy that fell back carries a cross-folder rename by an upload,
+                        // as a move fallback does: named by path, with its class.
+                        if let ExecutionEvent::CopyFallbackUploaded { relative, .. } = &event
+                            && let Some(logger) = &execution_logger
+                            && let Err(error) = logger.emit(
+                                LogEvent::new(EventLogLevel::Info, EventCode::EntryMoveFallback)
+                                    .reason(EventReason::ServerCopyFallback)
+                                    .profile(profile)
+                                    .path(relative),
                             )
                         {
                             record_progress_failure(
@@ -3359,7 +3440,8 @@ fn prepare_and_run_sync_reporting(
         // needs to know that nothing it uploads will ever compare as unchanged.
         warn_unhonoured_mtime(&settings.output, &client);
         // Recorded before any `?` below, so the counts survive every failure from here on.
-        let mut completion = SyncCompletion::deferred_only(deferred, lasting_skips(plan));
+        let mut completion =
+            SyncCompletion::deferred_only(deferred, lasting_skips(plan)).with_plan_moves(plan);
         completion.incomplete_listings = listing_names(&incomplete_directories);
         completion.link_guard_unchecked = plan.link_guard_unchecked;
         completion.add_deferred(std::mem::take(&mut completed.deferred));
@@ -3744,6 +3826,40 @@ fn log_run_entries(
                 .path(&record.relative),
         )?;
     }
+    // Every rename or move not carried on the NAS, planned or at execution, and every move source
+    // kept for the next mirror run: info, by path, with its cause.
+    let move_fallbacks = plan
+        .map_or(&[][..], |plan| &plan.move_fallbacks)
+        .iter()
+        .chain(completion.map_or(&[][..], |completion| &completion.report.move_fallbacks));
+    for fallback in move_fallbacks {
+        log_event(
+            logger,
+            LogEvent::new(EventLogLevel::Info, EventCode::EntryMoveFallback)
+                .reason(EventReason::of_move_fallback(fallback.cause))
+                .profile(profile)
+                .path(&fallback.relative),
+        )?;
+    }
+    let kept_sources = plan
+        .map_or(&[][..], |plan| &plan.move_sources_kept)
+        .iter()
+        .map(|source| source.relative.as_str())
+        .chain(
+            completion
+                .map_or(&[][..], |completion| &completion.report.move_sources_kept)
+                .iter()
+                .map(String::as_str),
+        );
+    for relative in kept_sources {
+        log_event(
+            logger,
+            LogEvent::new(EventLogLevel::Info, EventCode::EntryMoveFallback)
+                .reason(EventReason::MoveFellBackDeleteNextRun)
+                .profile(profile)
+                .path(relative),
+        )?;
+    }
     // A folder DSM listed short is named once, as the folder, in addition to each deletion inside
     // it that was withheld.
     for folder in completion.map_or(&[][..], |completion| &completion.incomplete_listings) {
@@ -4018,6 +4134,7 @@ fn run_is_partial(plan: Option<&SyncPlan>, completion: Option<&SyncCompletion>) 
 fn run_plan_options(
     settings: &config::ResolvedSync,
     server_copy: bool,
+    server_rename: bool,
     scope: &plan::Scope,
 ) -> PlanOptions {
     PlanOptions {
@@ -4026,7 +4143,10 @@ fn run_plan_options(
         max_delete: settings.safety.max_delete,
         compare: effective_compare_mode(settings),
         server_copy,
+        server_rename,
         scope: scope.clone(),
+        // Read from the verified-pair index after the listing, before the digest pass.
+        rename_evidence: plan::RenameEvidence::default(),
     }
 }
 
@@ -4196,6 +4316,45 @@ fn warn_deferred(output: &config::ResolvedOutput, deferred: &[DeferredPath]) {
     }
 }
 
+/// One info line per run naming, by cause, the new files uploaded rather than moved because nothing
+/// tied a remote-only file to them, and each one under `-v`. Not a warning: under `delete = false` a
+/// file that was already remote-only is never renamed away, which is the intent.
+fn note_moves_declined(output: &config::ResolvedOutput, plan: &SyncPlan) {
+    if output.quiet || plan.moves_declined.is_empty() {
+        return;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for decline in &plan.moves_declined {
+        *counts.entry(decline.cause.as_str()).or_insert(0_usize) += 1;
+    }
+    let causes = counts
+        .iter()
+        .map(|(cause, count)| format!("{count} {cause}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "info: moves-declined: {} new file(s) are uploaded rather than moved from a NAS file ({causes}); \
+         a NAS file is moved only when the verified-pair index shows its local copy was renamed or \
+         moved away, or when the run deletes remote-only files",
+        plan.moves_declined.len()
+    );
+    if output.verbosity > 0 {
+        for decline in &plan.moves_declined {
+            eprintln!(
+                "  {}: uploaded, {} ({}{})",
+                decline.relative,
+                decline.cause.describe(),
+                decline.cause.as_str(),
+                decline
+                    .from_relative
+                    .as_deref()
+                    .map(|from| format!("; {from}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+}
+
 /// A seed for this run's canary draw: different runs check different pairs.
 fn canary_seed(started_at: std::time::SystemTime) -> u64 {
     started_at
@@ -4348,8 +4507,11 @@ fn build_reconciliation_plan(
         sync::DigestSelection {
             compare,
             server_copy: run_options.server_copy,
+            server_rename: run_options.server_rename,
             delete: run_options.delete,
             incomplete: &scanned.incomplete_directories,
+            scope: &run_options.scope,
+            rename_evidence: &run_options.rename_evidence,
         },
         Some(&mut source),
         cancellation,
@@ -4445,6 +4607,7 @@ fn plan_local_paths(plan: &SyncPlan) -> impl Iterator<Item = &str> {
         .chain(&plan.post_deletes)
         .map(|action| action.local_relative.as_str())
         .chain(plan.creates.iter().map(|action| action.relative.as_str()))
+        .chain(plan.moves.iter().map(|action| action.to_relative.as_str()))
         .chain(plan.copies.iter().map(|action| action.to_relative.as_str()))
         .chain(
             plan.uploads
@@ -7848,7 +8011,7 @@ impl ProgressWiring {
         // upload when the server refuses the copy.
         let tracker = ProgressTracker::new(ProgressTotals {
             operations: operation_count(plan),
-            files: (plan.uploads.len() + plan.copies.len()) as u64,
+            files: (plan.uploads.len() + plan.copies.len() + plan.moves.len()) as u64,
             bytes: plan.upload_bytes.saturating_add(copy_fallback_bytes(plan)),
         });
         let mode = renderer_progress_mode(output);
@@ -7907,6 +8070,12 @@ impl ProgressWiring {
             // A rename moves no bytes and the progress plan declares no operation for it; the
             // result counts it as `renamed`.
             ExecutionEvent::Renamed { .. } => return,
+            // A move delivers a planned file without a transfer: one file, no bytes.
+            ExecutionEvent::Moved { .. } => (OperationKind::Upload, 0),
+            // Transferred under an observer from the same factory, like a copy fallback.
+            ExecutionEvent::MoveFallbackUploaded { .. } | ExecutionEvent::MoveSourceKept { .. } => {
+                return;
+            }
         };
         // The event arrives only after the mutation succeeded, so the operation opens and
         // closes together; `finish_success` credits the whole declared byte count.
@@ -8875,6 +9044,33 @@ fn write_completion_human_to<W: Write>(
         )
         .map_err(output_error)?;
     }
+    if report.moved > 0 {
+        writeln!(
+            writer,
+            "{} rename(s) or move(s) were carried on the NAS instead of uploaded.",
+            report.moved,
+        )
+        .map_err(output_error)?;
+    }
+    if completion.move_fallbacks() > 0 {
+        writeln!(
+            writer,
+            "{} renamed or moved file(s) were uploaded instead of carried on the NAS; each is named \
+             with its cause.",
+            completion.move_fallbacks(),
+        )
+        .map_err(output_error)?;
+    }
+    let kept_sources = completion.move_sources_kept().count();
+    if kept_sources > 0 {
+        writeln!(
+            writer,
+            "{kept_sources} move source(s) were kept on the NAS for the next mirror run, which \
+             deletes them ({}).",
+            plan::MOVE_SOURCE_KEPT_CAUSE
+        )
+        .map_err(output_error)?;
+    }
     if report.deletes_skipped > 0 {
         writeln!(
             writer,
@@ -9086,6 +9282,40 @@ fn write_plan_human_to<W: Write>(
     )
     .map_err(output_error)?;
     write_plan_scope_notice(writer, plan, scope)?;
+    if !plan.moves.is_empty() {
+        writeln!(
+            writer,
+            "{} rename(s) or move(s) are carried on the NAS with File Station Rename or CopyMove, \
+             proven by its MD5, instead of uploaded.",
+            plan.moves.len()
+        )
+        .map_err(output_error)?;
+    }
+    // Always shown: each is a file uploaded in full although a NAS file could have been moved.
+    for fallback in &plan.move_fallbacks {
+        writeln!(
+            writer,
+            "  MOVE-FALLBACK {}: uploaded, {} ({}{})",
+            fallback.relative,
+            fallback.cause.describe(),
+            fallback.cause.as_str(),
+            fallback
+                .from_relative
+                .as_deref()
+                .map(|from| format!("; candidate {from}"))
+                .unwrap_or_default()
+        )
+        .map_err(output_error)?;
+    }
+    for source in &plan.move_sources_kept {
+        writeln!(
+            writer,
+            "  KEPT-SOURCE {}: kept for the next mirror run, which deletes it ({})",
+            source.remote_path,
+            plan::MOVE_SOURCE_KEPT_CAUSE
+        )
+        .map_err(output_error)?;
+    }
     // Always shown, not only in detail: a skipped path is one this run will not carry, and the
     // operator has to be told which and why even when the actions are summarised.
     for entry in &plan.skipped {
@@ -9116,6 +9346,18 @@ fn write_plan_human_to<W: Write>(
             action.remote_path,
             action.reason.as_str(),
             action.reason.detail()
+        )
+        .map_err(output_error)?;
+    }
+    for action in &plan.moves {
+        writeln!(
+            writer,
+            "  MOVE   {} -> {} ({}, {}, {}; verified upload fallback before bytes move)",
+            action.from_remote_path,
+            action.to_remote_path,
+            format_bytes(action.expected_size),
+            action.steps.as_str(),
+            action.tier.as_str()
         )
         .map_err(output_error)?;
     }
@@ -9224,6 +9466,49 @@ fn remote_snapshot_value(snapshot: &RemoteSnapshot) -> Value {
     })
 }
 
+/// One move, as the plan document and its NDJSON form publish it.
+fn move_action_value(action: &plan::MoveAction) -> Value {
+    json!({
+        "from_relative": action.from_relative,
+        "from_remote_path": action.from_remote_path,
+        "to_relative": action.to_relative,
+        "to_remote_path": action.to_remote_path,
+        "expected_size": action.expected_size,
+        "content_md5": action.content_md5.to_string(),
+        "steps": action.steps.as_str(),
+        "intermediate_remote_path": action.steps.intermediate(),
+        "tier": action.tier.as_str(),
+        "proof": match action.proof {
+            synology_drive_sync::integrity::ContentMatch::Strong => "strong",
+            _ => "md5",
+        },
+        "source_snapshot_guard": remote_snapshot_value(&action.source_snapshot),
+        "verified_upload_fallback": "only-before-bytes-move",
+    })
+}
+
+/// New files uploaded rather than moved, counted by every cause, zeros included.
+fn moves_declined_value(declines: impl IntoIterator<Item = plan::MoveDeclineCause>) -> Value {
+    let mut counts = plan::MoveDeclineCause::ALL
+        .iter()
+        .map(|cause| (cause.as_str(), 0_usize))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for cause in declines {
+        *counts.entry(cause.as_str()).or_default() += 1;
+    }
+    json!(counts)
+}
+
+/// Moves made, by what tied each new file to its NAS file, zeros included.
+fn moved_by_tier_value(moved: &std::collections::BTreeMap<plan::MoveTier, usize>) -> Value {
+    json!(
+        plan::MoveTier::ALL
+            .iter()
+            .map(|tier| (tier.as_str(), moved.get(tier).copied().unwrap_or(0)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    )
+}
+
 fn plan_value(plan: &SyncPlan) -> Value {
     let mut value = plan_value_core(plan);
     if let Some(report) = &plan.pair_index {
@@ -9240,6 +9525,8 @@ fn plan_value_core(plan: &SyncPlan) -> Value {
             "upload_bytes": plan.upload_bytes,
             "server_copy_fallback_bytes": copy_fallback_bytes(plan),
             "server_copies": plan.copies.len(),
+            "moves": plan.moves.len(),
+            "move_fallbacks": plan.move_fallbacks.len(),
             "directories": plan.creates.len(),
             "deletions": plan.delete_count(),
             "renames": plan.renames.len(),
@@ -9260,6 +9547,8 @@ fn plan_value_core(plan: &SyncPlan) -> Value {
                 "remote_path": action.remote_path,
                 "reason": action.reason.as_str(),
             })).collect::<Vec<_>>(),
+            // Local renames and moves carried on the NAS instead of uploaded.
+            "moves": plan.moves.iter().map(move_action_value).collect::<Vec<_>>(),
             "copies": plan.copies.iter().map(|action| json!({
                 "from_relative": action.from_relative,
                 "from_remote_path": action.from_remote_path,
@@ -9300,6 +9589,22 @@ fn plan_value_core(plan: &SyncPlan) -> Value {
                 "entry_kind": action.kind.as_str(),
             })).collect::<Vec<_>>(),
         },
+        // New files with a move candidate that are uploaded instead, and why.
+        "move_fallbacks": plan.move_fallbacks.iter().map(|fallback| json!({
+            "relative": fallback.relative,
+            "from_relative": fallback.from_relative,
+            "cause": fallback.cause.as_str(),
+        })).collect::<Vec<_>>(),
+        // New files uploaded rather than moved because nothing tied a remote-only file to them.
+        "moves_declined": moves_declined_value(
+            plan.moves_declined.iter().map(|decline| decline.cause)
+        ),
+        // Sources of moves this mirror plan does not make, kept for its next run.
+        "move_sources_kept": plan.move_sources_kept.iter().map(|source| json!({
+            "relative": source.relative,
+            "remote_path": source.remote_path,
+            "cause": plan::MOVE_SOURCE_KEPT_CAUSE,
+        })).collect::<Vec<_>>(),
         // Paths this plan neither carries nor deletes, and why: each one used to fail the run.
         "skipped": plan.skipped.iter().map(|entry| json!({
             "path": entry.relative,
@@ -9349,6 +9654,12 @@ fn write_plan_ndjson_to<W: Write>(writer: &mut W, plan: &SyncPlan) -> Result<()>
                 "reason": action.reason.as_str(),
             }),
         )?;
+    }
+    for action in &plan.moves {
+        let mut record = move_action_value(action);
+        record["schema"] = json!("sdsync.plan-action.v1");
+        record["action"] = json!("move-remote-content");
+        write_json_line_to(writer, &record)?;
     }
     for action in &plan.copies {
         write_json_line_to(
@@ -9732,6 +10043,8 @@ fn plan_summary_record(plan: &SyncPlan) -> Value {
         "upload_bytes": plan.upload_bytes,
         "server_copy_fallback_bytes": copy_fallback_bytes(plan),
         "server_copies": plan.copies.len(),
+        "moves": plan.moves.len(),
+        "move_fallbacks": plan.move_fallbacks.len(),
         "directories": plan.creates.len(),
         "deletions": plan.delete_count(),
         "renames": plan.renames.len(),
@@ -9765,7 +10078,7 @@ fn reconciliation_value(reconciliation: &ReconciliationEvidence) -> Value {
 fn execution_value(completion: &SyncCompletion, elapsed: Duration) -> Value {
     let report = &completion.report;
     json!({
-        "changed": report.uploaded > 0 || report.copied > 0 || report.created > 0 || report.deleted > 0 || report.renamed > 0,
+        "changed": report.uploaded > 0 || report.copied > 0 || report.created > 0 || report.deleted > 0 || report.renamed > 0 || report.moved > 0,
         "uploaded": report.uploaded,
         "server_copied": report.copied,
         "upload_bytes": report.uploaded_bytes,
@@ -9773,6 +10086,23 @@ fn execution_value(completion: &SyncCompletion, elapsed: Duration) -> Value {
         "deleted": report.deleted,
         // Case-only renames made with File Station Rename.
         "renamed": report.renamed,
+        // Local renames and moves carried on the NAS (Rename or CopyMove) instead of uploaded.
+        "moved": report.moved,
+        // The same moves by what tied each new file to its NAS file.
+        "moved_by_tier": moved_by_tier_value(&report.moved_by_tier),
+        // New files uploaded rather than moved because nothing tied a remote-only file to them.
+        "moves_declined": moves_declined_value(completion.planned_moves_declined.iter().copied()),
+        // Renamed or moved files uploaded instead of carried, planned or at execution; each is an
+        // `entry.move_fallback` with its path and cause. Counted in `uploaded` when uploaded.
+        "move_fallbacks": completion.move_fallbacks(),
+        // Sources of moves that did not happen, kept by a mirror run for its next run.
+        "move_sources_kept": completion
+            .move_sources_kept()
+            .map(|relative| json!({
+                "path": relative,
+                "cause": plan::MOVE_SOURCE_KEPT_CAUSE,
+            }))
+            .collect::<Vec<_>>(),
         // Deletions kept rather than performed, and the files among them this run then uploaded so
         // the mirror converged instead of deferring to a run that may never be scheduled.
         "deletes_skipped": report.deletes_skipped,
@@ -11131,6 +11461,7 @@ fn compare_mode(value: cli::CompareArg) -> CompareMode {
 fn operation_count(plan: &SyncPlan) -> u64 {
     (plan.pre_deletes.len()
         + plan.creates.len()
+        + plan.moves.len()
         + plan.copies.len()
         + plan.uploads.len()
         + plan.post_deletes.len()
@@ -11261,10 +11592,14 @@ mod tests {
             rules: local::IgnoreRules::none(),
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: Vec::new(),
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 2,
             protected_entries: 1,
             upload_bytes: 0,
@@ -11524,6 +11859,7 @@ mod tests {
                 remote_path: "/share/root/new-directory".to_owned(),
                 reason: plan::ChangeReason::MissingRemote,
             }],
+            moves: Vec::new(),
             copies: vec![plan::CopyAction {
                 from_relative: "source/copied.bin".to_owned(),
                 from_remote_path: "/share/root/source/copied.bin".to_owned(),
@@ -11556,6 +11892,9 @@ mod tests {
                 }),
             }],
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 3,
             protected_entries: 2,
             upload_bytes: 11,
@@ -12322,6 +12661,8 @@ mod tests {
                 "changes",
                 "deletions",
                 "directories",
+                "move_fallbacks",
+                "moves",
                 "protected_entries",
                 "renames",
                 "server_copies",
@@ -12336,12 +12677,16 @@ mod tests {
             BTreeSet::from([
                 "copies",
                 "creates",
+                "moves",
                 "post_deletes",
                 "pre_deletes",
                 "renames",
                 "uploads",
             ])
         );
+        assert_eq!(planned["plan"]["move_fallbacks"], json!([]));
+        assert_eq!(planned["plan"]["move_sources_kept"], json!([]));
+        assert_eq!(planned["plan"]["moves_declined"]["no-rename-evidence"], 0);
         assert!(planned.get("result").is_none());
 
         let completion = SyncCompletion::default();
@@ -12365,6 +12710,11 @@ mod tests {
                 "incomplete_listings",
                 "kept_deletes_uploaded",
                 "link_guard_unchecked",
+                "move_fallbacks",
+                "move_sources_kept",
+                "moved",
+                "moved_by_tier",
+                "moves_declined",
                 "mtime_not_kept",
                 "outcome",
                 "pair_index",
@@ -12390,6 +12740,8 @@ mod tests {
                 "directories",
                 "kind",
                 "link_guard_unchecked",
+                "move_fallbacks",
+                "moves",
                 "protected_entries",
                 "renames",
                 "schema",
@@ -13199,6 +13551,158 @@ mod tests {
         }
     }
 
+    /// A plan with one move, one fallback and one kept source, as every output form renders it.
+    fn moving_plan() -> SyncPlan {
+        let digest = synology_drive_sync::integrity::ContentMd5::from_bytes([0x3c; 16]);
+        let mut plan = empty_plan();
+        plan.moves.push(plan::MoveAction {
+            from_relative: "a/x.bin".to_owned(),
+            from_remote_path: "/share/root/a/x.bin".to_owned(),
+            from_local_relative: "a/x.bin".to_owned(),
+            to_relative: "b/y.bin".to_owned(),
+            to_remote_path: "/share/root/b/y.bin".to_owned(),
+            local: local_file("b/y.bin", 9, 1_700_000_000_000),
+            expected_size: 9,
+            content_md5: digest,
+            proof: synology_drive_sync::integrity::ContentMatch::Md5Only,
+            tier: plan::MoveTier::RenameIdentity,
+            source_snapshot: RemoteSnapshot {
+                kind: local::EntryKind::File,
+                size: 9,
+                mtime_seconds: 1_700_000_000,
+                content_md5: None,
+                require_mtime: true,
+            },
+            steps: plan::MoveSteps::MoveThenRename {
+                destination_folder: "/share/root/b".to_owned(),
+                intermediate: "/share/root/b/x.bin".to_owned(),
+                new_name: "y.bin".to_owned(),
+            },
+            mirror: true,
+        });
+        plan.move_fallbacks.push(plan::MoveFallback {
+            relative: "c/new.bin".to_owned(),
+            from_relative: Some("c/old.bin".to_owned()),
+            cause: plan::MoveFallbackCause::ContentDiffers,
+        });
+        plan.move_sources_kept.push(plan::KeptMoveSource {
+            relative: "d/kept.bin".to_owned(),
+            remote_path: "/share/root/d/kept.bin".to_owned(),
+        });
+        plan
+    }
+
+    #[test]
+    fn moves_their_fallbacks_and_kept_sources_are_rendered_in_every_output_form() {
+        let plan = moving_plan();
+        assert_eq!(operation_count(&plan), 1);
+        let value = plan_value(&plan);
+        assert_eq!(value["summary"]["moves"], 1);
+        assert_eq!(value["summary"]["move_fallbacks"], 1);
+        assert_eq!(value["summary"]["changes"], true);
+        let action = &value["actions"]["moves"][0];
+        assert_eq!(action["steps"], "move-then-rename");
+        assert_eq!(action["intermediate_remote_path"], "/share/root/b/x.bin");
+        assert_eq!(action["proof"], "md5");
+        assert_eq!(action["content_md5"], "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c");
+        assert_eq!(action["source_snapshot_guard"]["content_md5"], Value::Null);
+        assert_eq!(
+            value["move_fallbacks"],
+            json!([{"relative": "c/new.bin", "from_relative": "c/old.bin", "cause": "content-differs"}])
+        );
+        assert_eq!(
+            value["move_sources_kept"][0]["cause"],
+            "move-fell-back-delete-next-run"
+        );
+
+        let records = plan_ndjson_values(&plan);
+        assert_eq!(records[0]["moves"], 1);
+        assert_eq!(records[0]["move_fallbacks"], 1);
+        assert_eq!(records[1]["action"], "move-remote-content");
+        assert_eq!(records[1]["schema"], "sdsync.plan-action.v1");
+        assert_eq!(records[1]["to_remote_path"], "/share/root/b/y.bin");
+
+        let mut human_output = resolved_output(cli::OutputFormat::Human);
+        human_output.verbosity = 1;
+        let planned = rendered_human(sync_output(
+            &plan,
+            None,
+            Duration::ZERO,
+            &human_output,
+            true,
+        ));
+        assert!(
+            planned.contains("1 rename(s) or move(s) are carried on the NAS"),
+            "{planned}"
+        );
+        assert!(
+            planned.contains(
+                "MOVE   /share/root/a/x.bin -> /share/root/b/y.bin (9 B, move-then-rename, rename-identity"
+            ),
+            "{planned}"
+        );
+        assert!(
+            planned.contains("MOVE-FALLBACK c/new.bin: uploaded, no NAS file of its size has its content (content-differs; candidate c/old.bin)"),
+            "{planned}"
+        );
+        assert!(
+            planned.contains("KEPT-SOURCE /share/root/d/kept.bin: kept for the next mirror run, which deletes it (move-fell-back-delete-next-run)"),
+            "{planned}"
+        );
+
+        let completion = SyncCompletion {
+            report: ExecutionReport {
+                moved: 2,
+                uploaded: 1,
+                move_fallbacks: vec![plan::MoveFallback {
+                    relative: "e/new.bin".to_owned(),
+                    from_relative: Some("e/old.bin".to_owned()),
+                    cause: plan::MoveFallbackCause::SourceChanged,
+                }],
+                move_sources_kept: vec!["e/old.bin".to_owned()],
+                ..ExecutionReport::default()
+            },
+            ..SyncCompletion::default()
+        }
+        .with_plan_moves(&plan);
+        assert_eq!(completion.move_fallbacks(), 2);
+        assert_eq!(
+            completion.move_sources_kept().collect::<Vec<_>>(),
+            ["d/kept.bin", "e/old.bin"]
+        );
+        let result = execution_value(&completion, Duration::from_millis(3));
+        assert_eq!(result["changed"], true);
+        assert_eq!(result["moved"], 2);
+        assert_eq!(result["move_fallbacks"], 2);
+        assert_eq!(
+            result["move_sources_kept"],
+            json!([
+                {"path": "d/kept.bin", "cause": "move-fell-back-delete-next-run"},
+                {"path": "e/old.bin", "cause": "move-fell-back-delete-next-run"},
+            ])
+        );
+        let completed = rendered_human(sync_output(
+            &plan,
+            Some(&completion),
+            Duration::from_millis(3),
+            &human_output,
+            false,
+        ));
+        assert!(
+            completed
+                .contains("2 rename(s) or move(s) were carried on the NAS instead of uploaded."),
+            "{completed}"
+        );
+        assert!(
+            completed.contains("2 renamed or moved file(s) were uploaded instead"),
+            "{completed}"
+        );
+        assert!(
+            completed.contains("2 move source(s) were kept on the NAS for the next mirror run"),
+            "{completed}"
+        );
+    }
+
     #[test]
     fn rich_plan_values_preserve_every_action_snapshot_and_fallback_guard() {
         let plan = rich_plan();
@@ -13390,6 +13894,10 @@ mod tests {
                 mtime_not_kept: 0,
                 copy_fallbacks: 0,
                 renamed: 0,
+                moved: 0,
+                move_fallbacks: Vec::new(),
+                move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -13403,6 +13911,9 @@ mod tests {
             reconciliation: None,
             pair_index: None,
             deposit: None,
+            planned_move_fallbacks: 0,
+            planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         });
         outcome.elapsed = Some(Duration::from_millis(17));
         outcome.error = Some("retained diagnostic".to_owned());
@@ -13960,6 +14471,10 @@ mod tests {
                 mtime_not_kept: 0,
                 copy_fallbacks: 0,
                 renamed: 0,
+                moved: 0,
+                move_fallbacks: Vec::new(),
+                move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -13973,6 +14488,9 @@ mod tests {
             reconciliation: None,
             pair_index: None,
             deposit: None,
+            planned_move_fallbacks: 0,
+            planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         };
         let mut human_output = resolved_output(cli::OutputFormat::Human);
         human_output.verbosity = 1;
@@ -14008,6 +14526,9 @@ mod tests {
                 reconciliation: None,
                 pair_index: None,
                 deposit: None,
+                planned_move_fallbacks: 0,
+                planned_move_sources_kept: Vec::new(),
+                planned_moves_declined: Vec::new(),
             }),
             Duration::from_millis(17),
             &human_output,
@@ -14120,6 +14641,10 @@ mod tests {
                 mtime_not_kept: 0,
                 copy_fallbacks: 0,
                 renamed: 0,
+                moved: 0,
+                move_fallbacks: Vec::new(),
+                move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -14133,6 +14658,9 @@ mod tests {
             reconciliation: None,
             pair_index: None,
             deposit: None,
+            planned_move_fallbacks: 0,
+            planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         });
         completed.elapsed = Some(Duration::from_millis(19));
         completed.error = Some("retained warning".to_owned());
@@ -14655,7 +15183,7 @@ mod tests {
         settings.safety.allow_empty_source = false;
 
         let options = sync::reconciliation_options(
-            &run_plan_options(&settings, true, &plan::Scope::parse("docs").unwrap()),
+            &run_plan_options(&settings, true, true, &plan::Scope::parse("docs").unwrap()),
             CompareMode::Metadata,
         );
 
@@ -14665,13 +15193,14 @@ mod tests {
         // ask the same question the run just answered.
         assert!(options.delete);
         assert!(options.server_copy);
+        assert!(options.server_rename);
         assert_eq!(options.compare, CompareMode::Metadata);
         assert_eq!(options.scope.single(), Some("docs"));
 
         // A run that was not deleting does not start now.
         settings.safety.delete = false;
         let options = sync::reconciliation_options(
-            &run_plan_options(&settings, false, &plan::Scope::root()),
+            &run_plan_options(&settings, false, false, &plan::Scope::root()),
             CompareMode::Metadata,
         );
         assert!(!options.delete);
@@ -15941,6 +16470,7 @@ mod status_command_tests {
             rules: local::IgnoreRules::none(),
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: vec![
                 plan::UploadAction {
@@ -15976,6 +16506,9 @@ mod status_command_tests {
             ],
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1_024,
@@ -16077,10 +16610,14 @@ mod resync_output_tests {
             rules: local::IgnoreRules::none(),
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: vec![upload("docs/a.txt", 1_000), upload("docs/b.txt", 24)],
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1_024,
@@ -16189,6 +16726,10 @@ mod resync_output_tests {
                 mtime_not_kept: 0,
                 copy_fallbacks: 0,
                 renamed: 0,
+                moved: 0,
+                move_fallbacks: Vec::new(),
+                move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -16202,6 +16743,9 @@ mod resync_output_tests {
             reconciliation: None,
             pair_index: None,
             deposit: None,
+            planned_move_fallbacks: 0,
+            planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         };
         let text = human(render(
             cli::OutputFormat::Human,

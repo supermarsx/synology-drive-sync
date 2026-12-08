@@ -124,7 +124,9 @@ keep the core's default of 25. The shell engine runs without the pair index and 
 **Removals are not changes when deletion is off.** A routine that does not allow deletion (`allow_delete=false`, so the run
 is started with `--no-delete`) ignores an inotify delete event: it can only find nothing to do. The events are counted in
 `ctl status` (`ignored_delete_events`) and named (`routine_events_ignored`, the first and then at most hourly). A rename
-still counts, because its new name is something to upload, and so does the removal of the source's own `.sdsyncignore`,
+still counts, because its new name is something to carry (the core moves the NAS file to it when the index shows the
+rename and File Station's MD5 proves the content, instead of uploading it), and so does the removal of the source's
+own `.sdsyncignore`,
 which re-includes what it excluded. The polling fallback cannot tell a removal from any other change
 and reports them all.
 
@@ -349,7 +351,9 @@ decide whether the evidence is recent enough for the intended workflow.
 
 ## Deletion approval is layered
 
-Remote-only entries are preserved unless every applicable layer agrees:
+Remote-only entries are preserved unless every applicable layer agrees (a NAS file whose source file
+the package's verified-pair index shows was renamed or moved is moved to the new name in any case: a
+move is never a deletion, and a file that was already remote-only is never renamed away):
 
 1. the profile enables **Mirror remote deletions** and has an explicit **Maximum deletions per run**;
 2. the routine enables **Permit profile deletion rules**; and

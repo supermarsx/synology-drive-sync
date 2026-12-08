@@ -170,7 +170,8 @@ Containers, the Rust SDK, the C ABI, profiles, and batches are covered in the
 
 > [!WARNING]
 > Synchronization is not backup. Even additive sync may replace a same-path remote file when the
-> local file changed. Keep independent, tested recovery that this tool cannot overwrite.
+> local file changed, and moves a remote file to a renamed source file's new name when it proves the
+> two hold the same content and that the source file was renamed. Keep independent, tested recovery that this tool cannot overwrite.
 
 > [!CAUTION]
 > Mirror deletion is off by default. It can be enabled by the effective CLI, environment, or profile

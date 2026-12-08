@@ -142,7 +142,7 @@ directory.created              entry.deleted
 retry.scheduled                cancellation.requested
 getinfo.batch_fallback         dns.pin_dropped
 run.partial                    entry.skipped                   entry.deferred
-result_record.failed
+entry.move_fallback            result_record.failed
 reconcile.evidence             reconcile.carry_canary_mismatch
 pair_index.served              pair_index.canary_mismatch      pair_index.unusable
 pair_index.store_failed
@@ -165,9 +165,9 @@ not have them, so every record listed before this release renders byte for byte 
 | `connection` | `connection.established` | Scheme, host, port, base path, redirect policy, certificate policy. |
 | `session` | `session.established` | SID length, whether a token was issued, the requested login format, and whether the server set a cookie. |
 | `call` | `api_call.*`, `retry.scheduled`, `getinfo.batch_fallback` | One HTTP round trip: see below. |
-| `reason` | `dns.pin_dropped`, `run.failed`, `run.partial`, `upload.failed`, `entry.skipped`, `entry.deferred`, `result_record.failed` | The class of the failure, skip or deferral: one token from the closed list below. Never error text. |
+| `reason` | `dns.pin_dropped`, `run.failed`, `run.partial`, `upload.failed`, `entry.skipped`, `entry.deferred`, `entry.move_fallback`, `result_record.failed` | The class of the failure, skip or deferral: one token from the closed list below. Never error text. |
 | `profile` | records attributable to one profile | The profile name (`[A-Za-z0-9_-]`). Every record of a profile's sync or plan job carries it, including the transport's `api_call.*` and `retry.scheduled`. |
-| `path` | `upload.failed`, `entry.skipped`, `entry.deferred`, `result_record.failed`, `deposit.recovered`, `deposit.warning`, and `run.failed` when the failure concerns one entry | Relative path of the entry concerned, percent-encoded so it stays one safe token and decodes exactly: every byte outside `A-Z a-z 0-9 . - _ / : ,` (non-ASCII, space and `%` included) is written `%XX`. Cut at 255 characters with a trailing `~`, which never splits an escape. Never on authentication or connection records. |
+| `path` | `upload.failed`, `entry.skipped`, `entry.deferred`, `entry.move_fallback`, `result_record.failed`, `deposit.recovered`, `deposit.warning`, and `run.failed` when the failure concerns one entry | Relative path of the entry concerned, percent-encoded so it stays one safe token and decodes exactly: every byte outside `A-Z a-z 0-9 . - _ / : ,` (non-ASCII, space and `%` included) is written `%XX`. Cut at 255 characters with a trailing `~`, which never splits an escape. Never on authentication or connection records. |
 
 `run.partial` replaces `run.completed` for a run that finished without error but left entries for
 the next run (changed during the run, a kept deletion, a refused server-side copy); the entries
@@ -189,7 +189,17 @@ upload_failed
 evidence_canary_mismatch  pair_index_unusable       pair_index_store_failed   tree_too_large_for_memory
 entropy_unavailable
 deposit_journal_unavailable deposit_not_atomic_unavailable deposit_recovery
+move_content_differs      move_md5_unavailable      move_proof_budget         move_rename_unsupported
+move_intermediate_taken   move_candidate_taken      move_comma_ambiguous      move_old_name_back
+move_source_changed       move_failed               move_fell_back_delete_next_run
 ```
+
+`entry.move_fallback` (info) names, with its `path`, a renamed or moved file that was uploaded
+instead of moved on the NAS, and why (`move_*`, one per cause of the plan's and the result's move
+fallbacks), or a NAS file a mirror run kept because the move planned from it fell back
+(`move_fell_back_delete_next_run`: the next mirror run deletes it). A server-side copy that falls back
+to an upload is an `entry.move_fallback` too, with reason `server_copy_fallback`. None of them is a
+failure or a deferral: the file synced either way.
 
 `reconcile.evidence` counts the pairs post-run reconciliation carried from the plan pass
 (`operations`) and verified live (`files`); `reconcile.carry_canary_mismatch` names a canary that
@@ -323,7 +333,7 @@ For example, a single-profile `plan --output json` returns the full plan in one
 `sdsync.plan.v1` object:
 
 ```json
-{"schema":"sdsync.plan.v1","plan":{"summary":{"uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":0,"server_copies":0,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true},"link_guard_unchecked":0,"actions":{"pre_deletes":[],"creates":[{"relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}],"copies":[],"uploads":[{"relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}],"post_deletes":[],"renames":[]}}}
+{"schema":"sdsync.plan.v1","plan":{"summary":{"uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":0,"server_copies":0,"moves":1,"move_fallbacks":0,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true},"link_guard_unchecked":0,"move_fallbacks":[],"moves_declined":{"local-twin-present":0,"archived-remote-only":0,"fresh-copy":0,"remote-changed-since-verified":0,"no-rename-evidence":0},"move_sources_kept":[],"actions":{"pre_deletes":[],"creates":[{"relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}],"moves":[{"from_relative":"draft/notes.txt","from_remote_path":"/team/export/draft/notes.txt","to_relative":"releases/notes.txt","to_remote_path":"/team/export/releases/notes.txt","expected_size":2048,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","steps":"move","intermediate_remote_path":null,"proof":"md5","tier":"rename-identity","source_snapshot_guard":{"entry_kind":"file","size":2048,"mtime_seconds":1785769200,"content_md5":null,"require_mtime":true},"verified_upload_fallback":"only-before-bytes-move"}],"copies":[],"uploads":[{"relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}],"post_deletes":[],"renames":[]}}}
 ```
 
 ### Change reasons
@@ -349,18 +359,63 @@ therefore reports only `missing-remote`, `size-differs`, and `type-replaced`, an
 comparison uses File Station's server-side MD5, and a pair whose strong digests are both known and
 disagree is a difference even when the MD5s match. The complete MD5, IEEE CRC32 and SHA-256
 fingerprint is required only where a digest authorises a mutation, namely a deletion guard and the
-source of a server-side copy. When content mode has no usable digest pair but
-the modification times differ, it reports the difference it did observe, `mtime-differs`.
+source of a server-side copy. A move destroys no bytes, so it is proven like a comparison: File
+Station's MD5 of the old NAS file against the new file's live local fingerprint. When content mode has
+no usable digest pair but the modification times differ, it reports the difference it did observe,
+`mtime-differs`.
+
+### Moves
+
+A renamed or moved local file whose content a remote-only NAS file is proven to hold is a `moves`
+action instead of an upload: `from_relative`/`from_remote_path` is the NAS file, `to_relative`/
+`to_remote_path` the new name, exactly where an upload would have written. `steps` is `rename` (the same
+folder, one File Station `Rename`), `move` (another folder, the same name, one `CopyMove` with
+`remove_src`) or `move-then-rename` (another folder and a new name: the `CopyMove` to
+`intermediate_remote_path`, the old name in the new folder, then the `Rename`). `proof` is `md5` (File
+Station's server-side MD5), or `strong` when the NAS file's full fingerprint happened to be known. `tier`
+is what tied the new file to the NAS file beyond the proof: `rename-identity` (the verified-pair index
+recorded the NAS file's local copy at its old name, which is gone, and the new file is that very file:
+the same device, inode, size and modification time), `copy-then-delete` (the same record, and the new
+file is another inode with its size and time to the second) or `content` (content alone, only on a run
+that deletes). Without `--delete` only the first two move a file, so a file that was already
+remote-only is never renamed away. A move is never a deletion and never counted as one.
+`source_snapshot_guard` is what the NAS file must still be when the move runs.
+
+`moves_declined` counts, by cause, the new files uploaded rather than moved because nothing tied a NAS
+file to them: `local-twin-present` (a file the source still holds has the content: a deliberate
+duplicate), `archived-remote-only` (the remote-only files of its size were already remote-only),
+`fresh-copy` (one lost its local copy this run, but the new file is another inode with another time),
+`remote-changed-since-verified` and `no-rename-evidence` (no index: Windows, `metadata` and `size-only`,
+or no `--pair-index`). Every cause is present, zero or not. They are counted, not named per path: one
+`info: moves-declined` line per run on standard error, and `-v` names each file.
+
+The plan's `move_fallbacks` lists the new files that had a candidate and are uploaded instead, with the
+best-ranked candidate (`from_relative`, or `null`) and the `cause`: `content-differs`,
+`md5-unavailable`, `move-proof-budget`, `rename-unsupported`, `intermediate-taken`, `candidate-taken` or
+`comma-ambiguous`. `move_sources_kept` lists the NAS files a mirror plan keeps for its next run with
+cause `move-fell-back-delete-next-run`. In human output a move is a `MOVE <from> -> <to>` line, a
+fallback a `MOVE-FALLBACK` line and a kept source a `KEPT-SOURCE` line; the last two are always shown.
 
 `sync --output json` uses `sdsync.sync.v1`, retains the complete `plan`, and adds `result`. A changed
 sync result contains `changed`, `uploaded`, `server_copied`, `upload_bytes`,
-`directories_created`, `deleted`, `renamed`, `deletes_skipped`, `kept_deletes_uploaded`, `changed_during_run`,
+`directories_created`, `deleted`, `renamed`, `moved`, `moved_by_tier`, `moves_declined`,
+`move_fallbacks`, `move_sources_kept`,
+`deletes_skipped`, `kept_deletes_uploaded`, `changed_during_run`,
 `failed`, `outcome`, `deferred`, `mtime_not_kept`, `skipped`, `incomplete_listings`,
 `incomplete_listing_folders`, `recovered`, `request_floor`, and `elapsed_ms`; an already-synchronized run uses
 `"result":{"changed":false}`. [Partial runs, deferrals and skips](#partial-runs-deferrals-and-skips)
 defines the verdict fields. In human output a case-only rename is a `RENAME <from> -> <to>` line of the
 plan, and a sync that made any closes with `N case-only rename(s) were made on the NAS with File Station
 Rename.`
+
+`moved` counts the renames and moves carried on the NAS, and `moved_by_tier` splits them by tier
+(`rename-identity`, `copy-then-delete`, `content`); `moves_declined` is the plan's count by cause.
+`move_fallbacks` counts the renamed or moved
+files uploaded instead, at planning and at execution (`old-name-back`, `source-changed`, `move-failed`
+or `comma-ambiguous`), each also an `entry.move_fallback` record with its path and cause; those uploaded
+are in `uploaded` too. `move_sources_kept` names, as `{path, cause}`, each NAS file a mirror run kept
+because the move planned from it fell back: a notice that does not change the outcome, and the next
+mirror run deletes it.
 
 `deletes_skipped` counts planned mirror deletions the run kept rather than performed: the local path
 exists again, or a kept deletion beneath a directory left it non-empty. `kept_deletes_uploaded` counts
@@ -543,7 +598,8 @@ A deletion or rename of a NAS path whose text **before the first comma** is itse
 is withheld (`remote-skipped`, naming that entry), and
 so are the folders above it. File Station's path arguments are JSON arrays, and it is not yet known
 whether DSM splits an element on commas; deleting `/team/a,b` must not be able to delete `/team/a`.
-A server copy of such a path falls back to an upload. See the NAS question in
+A server copy or a move of such a path (its source, or the name a two-step move passes through)
+falls back to an upload, the move named `comma-ambiguous`. See the NAS question in
 [production acceptance](production-acceptance.md#questions-only-a-real-nas-can-answer).
 
 When a remote checksum fails with the same cause for three files in a row (or three before any
@@ -565,16 +621,17 @@ ordered as follows:
 
 1. one `sdsync.plan.v1` record with `kind: "summary"`;
 2. zero or more `sdsync.plan-action.v1` records in execution order—`delete-conflict`,
-   `create-directory`, `copy-remote-content`, `upload`, `delete`, then `rename` (a case-only File Station
+   `create-directory`, `move-remote-content` (the fields of a plan's `moves` action),
+   `copy-remote-content`, `upload`, `delete`, then `rename` (a case-only File Station
    rename, carried last, with `relative`, `from_remote_path`, `to_remote_path` and `entry_kind`);
 3. for `sync` only, one `sdsync.output.v1` record with `kind: "completion"`.
 
 ```ndjson
-{"schema":"sdsync.plan.v1","kind":"summary","uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":4096,"server_copies":1,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true,"link_guard_unchecked":0}
+{"schema":"sdsync.plan.v1","kind":"summary","uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":4096,"server_copies":1,"moves":0,"move_fallbacks":0,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true,"link_guard_unchecked":0}
 {"schema":"sdsync.plan-action.v1","action":"create-directory","relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}
 {"schema":"sdsync.plan-action.v1","action":"copy-remote-content","from_relative":"old/report.bin","from_remote_path":"/team/export/old/report.bin","to_relative":"new/report.bin","to_remote_path":"/team/export/new/report.bin","expected_size":4096,"expected_mtime_seconds":1785769200,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","source_snapshot_guard":{"entry_kind":"file","size":4096,"mtime_seconds":1785769200,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","require_mtime":true},"verified_upload_fallback":"only-before-copy-task-start"}
 {"schema":"sdsync.plan-action.v1","action":"upload","relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}
-{"schema":"sdsync.output.v1","kind":"completion","result":{"changed":true,"uploaded":1,"server_copied":1,"upload_bytes":5242880,"directories_created":1,"deleted":0,"renamed":0,"deletes_skipped":0,"kept_deletes_uploaded":0,"changed_during_run":0,"failed":false,"outcome":"complete","deferred":[],"link_guard_unchecked":0,"mtime_not_kept":0,"skipped":0,"incomplete_listings":0,"incomplete_listing_folders":[],"recovered":{"retries":0,"reauthentications":0,"reauthentication_failures":0,"keepalive_failures":0,"server_tasks_not_stopped":0,"server_copy_fallbacks":0},"request_floor":{"session_touches_skipped":2,"getinfo_batches":1,"getinfo_requests_saved":3,"getinfo_batch_fallbacks":0,"ancestor_cache_hits":1,"list_waves_parallel":1,"list_folders_parallel":4,"md5_lanes":4,"md5_lanes_widened":0,"md5_lanes_narrowed":0,"dns_lookups":1,"dns_reused":2,"dns_pins_dropped":0},"elapsed_ms":8421}}
+{"schema":"sdsync.output.v1","kind":"completion","result":{"changed":true,"uploaded":1,"server_copied":1,"upload_bytes":5242880,"directories_created":1,"deleted":0,"renamed":0,"moved":0,"moved_by_tier":{"rename-identity":0,"copy-then-delete":0,"content":0},"moves_declined":{"local-twin-present":0,"archived-remote-only":0,"fresh-copy":0,"remote-changed-since-verified":0,"no-rename-evidence":0},"move_fallbacks":0,"move_sources_kept":[],"deletes_skipped":0,"kept_deletes_uploaded":0,"changed_during_run":0,"failed":false,"outcome":"complete","deferred":[],"link_guard_unchecked":0,"mtime_not_kept":0,"skipped":0,"incomplete_listings":0,"incomplete_listing_folders":[],"recovered":{"retries":0,"reauthentications":0,"reauthentication_failures":0,"keepalive_failures":0,"server_tasks_not_stopped":0,"server_copy_fallbacks":0},"request_floor":{"session_touches_skipped":2,"getinfo_batches":1,"getinfo_requests_saved":3,"getinfo_batch_fallbacks":0,"ancestor_cache_hits":1,"list_waves_parallel":1,"list_folders_parallel":4,"md5_lanes":4,"md5_lanes_widened":0,"md5_lanes_narrowed":0,"dns_lookups":1,"dns_reused":2,"dns_pins_dropped":0},"elapsed_ms":8421}}
 ```
 
 A plan-only NDJSON stream ends after its last action. An unchanged sync emits the summary followed

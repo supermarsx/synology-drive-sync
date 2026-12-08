@@ -63,7 +63,10 @@ No hosted search account is required.
 ## The short safety model
 
 - The source is authoritative and is never changed by this tool.
-- Remote-only entries are preserved unless deletion is enabled at every required layer.
+- Remote-only entries are preserved unless deletion is enabled at every required layer. A source
+  file the verified-pair index shows was renamed or moved is carried by moving its NAS file to the new
+  name, so the old name does not stay as a duplicate; a move is never a deletion, and a file that was
+  already remote-only is never renamed away.
 - Passwords, TOTP seeds, current OTP codes, and bearer-token values are not valid TOML values.
 - HTTPS is required by default; private certificate authorities have an explicit trust path.
 - A plan is not a backup. Enable and test independent version history, snapshots, or backup first.

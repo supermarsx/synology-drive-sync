@@ -18,7 +18,9 @@ application, and keep secrets and callbacks away from diagnostic formatting.
 The engine builds local ignore rules/inventory and remote inventory beneath a validated `RemoteRoot`.
 Content-mode planning intentionally selects the minimum remote files needed for same-path comparison,
 safe server-copy candidates, and deletion guards, then streams those files once to compute MD5,
-IEEE CRC32, and SHA-256 together.
+IEEE CRC32, and SHA-256 together. The candidates of a move (a renamed or moved local file) need File
+Station's server-side MD5 alone, never a download; a deletion guard is not downloaded for a NAS file
+that is about to be moved.
 
 Never replace an unavailable digest with a zero, empty string, or assumed mismatch. The planner and
 executor fail closed when the safety decision depends on missing remote metadata: the affected path
@@ -31,11 +33,16 @@ The frozen request controls:
 - deletion enablement and per-plan cap;
 - empty-source permission;
 - content, metadata, or size-only comparison;
-- availability of verified server-side copy.
+- availability of verified server-side copy, and of File Station Rename, which every move needs.
 
 The engine presents an immutable `PlanSummary` exactly once after current inventories/hashes and before
 mutation. It exposes ordered `PlannedChange` entries, operation, remote path, optional source, bytes,
-and reason plus aggregate create/copy/upload/delete/protected/unchanged counts. The plan-decision
+and reason plus aggregate create/copy/upload/delete/protected/unchanged counts. A move is a
+`PlanOperation::MoveRemoteContent` change whose source is the NAS file moved and whose reason is its
+steps and tier, as `rename (content)`; `PlanSummary::moves()` counts them,
+`PlanSummary::move_fallbacks()` names the new files uploaded instead, with their cause, and
+`PlanSummary::moves_declined()` counts those no NAS file was tied to. Without deletion the SDK moves
+nothing: it keeps no verified-pair index to tell a rename from an archive. The plan-decision
 callback returns `PreviewOnly` or `Apply`.
 
 ## Execute and observe

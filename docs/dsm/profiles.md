@@ -24,7 +24,7 @@ Create a distinct profile, validate it, and remove the old one when a name must 
 
 Comparison behavior:
 
-- **Content** compares size and File Station's server-side MD5 (a modification time that moved alone does not trigger an upload); deletions and server-side copies additionally require the complete MD5, IEEE CRC32 and SHA-256 fingerprint. It is the strongest normal correspondence mode.
+- **Content** compares size and File Station's server-side MD5 (a modification time that moved alone does not trigger an upload); deletions and server-side copies additionally require the complete MD5, IEEE CRC32 and SHA-256 fingerprint. A renamed or moved file is moved on the NAS instead of uploaded, so the old name does not stay behind as a duplicate, when its server-side MD5 proves the content and, for a profile that does not delete, the package's verified-pair index shows its old name's local copy was renamed or moved away: without deletion, a file that was already remote-only is never renamed away. It is the strongest normal correspondence mode.
 - **Metadata** uses size and mtime and can miss same-size/same-time content changes.
 - **Size only** is the weakest and should be reserved for a deliberately accepted workflow.
 
