@@ -58,7 +58,12 @@ embedding application must read them to know what was left out.
 `ExecutionSummary` carries the same counters as the command-line result: `deleted()`, `created()`,
 `copied()`, `uploaded()`, `uploaded_bytes()`, `mtime_not_kept()` (destinations whose modification time
 the NAS did not keep, so a `metadata` comparison will see them changed next run),
-`copy_fallbacks()`, `deletes_skipped()`, `kept_deletes_uploaded()` and `renamed()`.
+`copy_fallbacks()`, `deletes_skipped()`, `kept_deletes_uploaded()`, `renamed()`, `moved()` (renames
+and moves carried on the NAS instead of uploaded), `move_fallbacks()` (planned moves uploaded instead,
+also in `uploaded()`) and `move_sources_kept()` (sources a mirror run kept because their move fell
+back; the next run deletes them). Each move is a `MutationEvent::Moved`, each fallback a
+`MutationEvent::MoveFallbackUploaded` with its cause, each kept source a `MutationEvent::MoveSourceKept`.
+`MutationEvent` and `PlanOperation` are `#[non_exhaustive]`: match them with a wildcard arm.
 `SyncOutcome::incomplete_listings()` names the NAS folders DSM listed short, where no deletion was
 made. `SyncOutcome::recovered()` reports the
 retries, re-authentications, keepalive failures and unconfirmed server tasks the engine absorbed; the

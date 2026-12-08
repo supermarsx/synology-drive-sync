@@ -25,7 +25,7 @@
     <dt>In sync</dt><dd>Present on both sides and equal under the profile's comparison setting. This is a comparison taken when you ask, not a run verdict: when a profile's last run failed, was cancelled or was partial, the stored totals say so beside it (<em>Last run failed: cause</em>) instead of showing a bare in-sync count.</dd>
     <dt>Differs</dt><dd>Present on both sides and scheduled for upload. The <strong>Why</strong> column names the evidence that decided it, such as differing size or differing modification time.</dd>
     <dt>Missing remotely</dt><dd>Present locally with no entry at the destination path.</dd>
-    <dt>Remote only</dt><dd>Present on the NAS with no local counterpart. It is removed only by a mirror run with deletion separately approved, never by this page.</dd>
+    <dt>Remote only</dt><dd>Present on the NAS with no local counterpart. It is removed only by a mirror run with deletion separately approved, or moved to a renamed file's new name when a sync proves it holds that file's content; never by this page.</dd>
     <dt>Type conflict</dt><dd>Both sides exist but one is a file and the other a directory. This is the state that makes a sync fail rather than proceed.</dd>
     <dt>Excluded</dt><dd>Never synchronized, because an ignore rule, a DSM-managed path, or a mount boundary excludes it.</dd>
   </dl>

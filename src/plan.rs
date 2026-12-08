@@ -3633,7 +3633,8 @@ pub enum StatusState {
     Differs(ChangeReason),
     /// Present locally, absent remotely.
     MissingRemote,
-    /// Present remotely, absent locally. Removed only by a mirror run.
+    /// Present remotely, absent locally. Removed only by a mirror run, or moved to a renamed
+    /// local file's name when a sync proves it holds that file's content.
     RemoteOnly,
     /// Both sides exist but disagree about file versus directory.
     TypeConflict {

@@ -25,8 +25,9 @@ The deterministic suite has these complementary layers:
 - **Stateful File Station mock E2E tests** run real CLI flows against a local HTTP server that
   models reverse-proxy prefixes and discovery fallback, authentication/TOTP and independent
   sessions, inventory and permissions, disposable write-probe cleanup, all-target batch preflight,
-  additive and destructive parity, guarded type-conflict replacement, verified server-side rename
-  copies, retry reconciliation, and final rescan/replan checks. They also cover the failure
+  additive and destructive parity, guarded type-conflict replacement, renames and moves carried on
+  the NAS (and each way one falls back to an upload), verified server-side copies, retry
+  reconciliation, and final rescan/replan checks. They also cover the failure
   vocabulary: a file that changes while it is hashed (exit `3`, `outcome: "partial"`, the deferral
   carried to the next run), a source that vanishes after upload, DSM session expiry with exactly one
   re-login, paginated and Advanced-Permission-hidden listings, a server-side copy that finishes with an

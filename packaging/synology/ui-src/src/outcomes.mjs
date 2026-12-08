@@ -126,6 +126,19 @@ const REASONS = Object.freeze({
   deposit_not_atomic_unavailable: ["this DSM offers no File Station Rename, which uploading each file whole and then renaming it into place needs, so nothing was written", "Update DSM: File Station on DSM 7 offers Rename. From the command line, --deposit direct uploads without it (a run killed mid-upload can then leave a partial file)."],
   "deposit-not-atomic-unavailable": ["not synced until you fix this: this DSM offers no File Station Rename, which uploading each file whole and then renaming it into place needs, so nothing was written", "Update DSM: File Station on DSM 7 offers Rename. From the command line, --deposit direct uploads without it (a run killed mid-upload can then leave a partial file)."],
   deposit_recovery: ["a file an interrupted run was uploading needed settling, or could not be settled", "Review Logs for the NAS path and what was done; a kept ~sdsync-prev- file is the previous version, remove it by hand once you know which version you want."],
+  // Why a renamed or moved file was uploaded instead of moved on the NAS (`entry.move_fallback`):
+  // notices, never a failure of the run. The file synced either way.
+  move_content_differs: ["a new file was uploaded: no file of its size on the NAS has its content", "Nothing to do."],
+  move_md5_unavailable: ["a renamed file was uploaded: the NAS gave no checksum to prove it was the same file", "Nothing to do; if it repeats, check the NAS can checksum files (File Station MD5)."],
+  move_proof_budget: ["a renamed file was uploaded: this run had already checked as many renames as one run may", "Nothing to do; the next run checks the rest."],
+  move_rename_unsupported: ["a renamed file was uploaded: this DSM cannot rename or move files in File Station", "Update DSM to move renamed files instead of uploading them."],
+  move_intermediate_taken: ["a renamed file was uploaded: the name its move passes through was taken", "Nothing to do."],
+  move_candidate_taken: ["a renamed file was uploaded: its old copy on the NAS was moved to another file with the same content", "Nothing to do."],
+  move_comma_ambiguous: ["a renamed file was uploaded: a comma in its NAS path makes moving it unsafe", "Nothing to do; renaming the folder or file without the comma lets it move."],
+  move_old_name_back: ["a renamed file was uploaded: its old name exists in the source again", "Nothing to do."],
+  move_source_changed: ["a renamed file was uploaded: its old copy changed on the NAS after the run checked it", "Nothing to do."],
+  move_failed: ["a renamed file was uploaded: File Station did not move it", "Nothing to do; review Logs if it repeats."],
+  move_fell_back_delete_next_run: ["the old copy of a renamed file was kept on the NAS for one more run", "Nothing to do: the next run deletes it."],
   "source-changed": ["files changed during the run", "They sync next run."],
   // Lasting, and clear by themselves: the run exits 0 and the file is tried every run. Their detail
   // names the file (`keeps_failing path=<p> runs=<n> ...`); keepsFailingSentence reads it.

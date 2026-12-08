@@ -30,7 +30,7 @@ Use a quiescent, exclusively owned local directory containing:
 - a binary file large enough to exercise the real proxy upload path;
 - a nested file and an empty directory;
 - a file that will be changed between two syncs.
-- `move-from/server-copy.bin`, whose bytes are unique in the corpus and which is at least 8 MiB, for the cross-parent server-copy exercise. A smaller moved file is uploaded instead, because the copy's source read and task cost more than sending it.
+- `move-from/server-copy.bin`, whose bytes are unique in the corpus, for the cross-parent move exercise. Any size above zero is carried; an empty file has one possible content and is simply uploaded.
 
 Record content hashes outside the source tree. On Unix:
 
@@ -138,7 +138,7 @@ synology-drive-sync plan ./acceptance-source \
 
 Confirm every path is under the disposable destination and that `deletions` is zero. Then run the same invocation as `sync` without `--delete`. A second unchanged `plan --exit-code` must exit `0`. Change the designated local file, plan again, sync it, and verify the resulting plan is empty.
 
-Next prove the non-destructive server-copy optimization from that clean baseline. Move the unique file to a different parent while preserving its basename:
+Next prove that a rename is carried on the NAS rather than duplicated, from that clean baseline. Move the unique file to a different parent while preserving its basename:
 
 ```bash
 mkdir -p ./acceptance-source/move-to
@@ -150,10 +150,11 @@ synology-drive-sync plan ./acceptance-source \
   --username acceptance-bot \
   --output json > ./acceptance-copy-plan.json
 jq -e '
-  .plan.summary.server_copies == 1 and
+  .plan.summary.moves == 1 and
   .plan.summary.uploads == 0 and
   .plan.summary.upload_bytes == 0 and
-  (.plan.actions.copies | length) == 1
+  .plan.summary.deletions == 0 and
+  (.plan.actions.moves | length) == 1
 ' ./acceptance-copy-plan.json
 ```
 
@@ -162,13 +163,13 @@ PowerShell can assert the same contract with:
 ```powershell
 $copyPlan = Get-Content '.\acceptance-copy-plan.json' -Raw | ConvertFrom-Json
 $summary = $copyPlan.plan.summary
-if ($summary.server_copies -ne 1 -or $summary.uploads -ne 0 -or
-    $summary.upload_bytes -ne 0 -or $copyPlan.plan.actions.copies.Count -ne 1) {
-    throw 'Expected exactly one server copy with no upload bytes'
+if ($summary.moves -ne 1 -or $summary.uploads -ne 0 -or $summary.deletions -ne 0 -or
+    $summary.upload_bytes -ne 0 -or $copyPlan.plan.actions.moves.Count -ne 1) {
+    throw 'Expected exactly one server-side move with no upload bytes'
 }
 ```
 
-Inspect the copy action's source and destination, then execute it with JSON output:
+Inspect the move action's source, destination and `steps` (`move`), then execute it with JSON output:
 
 ```bash
 synology-drive-sync sync ./acceptance-source \
@@ -177,19 +178,20 @@ synology-drive-sync sync ./acceptance-source \
   --username acceptance-bot \
   --output json > ./acceptance-copy-sync.json
 jq -e '
-  .result.server_copied == 1 and
+  .result.moved == 1 and
   .result.uploaded == 0 and
-  .result.upload_bytes == 0
+  .result.upload_bytes == 0 and
+  .result.deleted == 0
 ' ./acceptance-copy-sync.json
 ```
 
-Require exactly one completed server copy, zero uploads, and zero uploaded bytes. Because this is additive, the original remote file remains; verify both copies have the expected bytes, then remove only the stale original through File Station before the later deletion-isolation exercise. Require another empty plan and regenerate the SHA-256 manifest from section 2 so it describes the final local paths.
+Require exactly one completed move, zero uploads, zero uploaded bytes and zero deletions. The run is additive, yet the original remote path is gone: the file was moved on the NAS, not copied, and a move is never counted as a deletion. Verify the moved file has the expected bytes and that `move-from/server-copy.bin` no longer exists on the NAS. Require another empty plan and regenerate the SHA-256 manifest from section 2 so it describes the final local paths.
 
-This optimization requires a unique byte-identical remote candidate, different source and destination parents, the same final basename, and File Station server-copy support. A basename-changing rename or a same-parent move intentionally falls back to a verified upload; that fallback does not satisfy this server-copy acceptance assertion.
+A move is planned when File Station's server-side MD5 of a remote-only NAS file of the same size equals the MD5 of the new file's live local fingerprint; nothing is downloaded. A rename in the same folder is one File Station `Rename`, a move to another folder one `CopyMove` with `remove_src`, and a move to another folder under a new name the `CopyMove` and then the `Rename`. Repeat the exercise with a same-folder rename and expect `steps` `rename`. A move that cannot be made is uploaded instead and named in `plan.move_fallbacks` or the result's `move_fallbacks`, with its cause; that fallback does not satisfy this acceptance assertion.
 
 ## 6. Verify bytes and Drive indexing externally
 
-The default `content` comparison requires matching size and File Station's server-side MD5; the modification time is not consulted, so equal bytes whose time moved are not re-sent. Each upload is verified against the destination's own length and File Station's server-side MD5, computed from a fingerprint of the bytes that went onto the wire; the bytes are not transferred back. The paths that read a remote file back in full are the ones whose evidence has to stand on its own: a server-side copy's source and the guard that authorises a mirror deletion. Those require the complete MD5, IEEE CRC32 and SHA-256 fingerprint, and an MD5 agreement alone is never enough to delete or duplicate remote data. Explicit `metadata` and `size-only` performance modes provide weaker change detection and do not establish content equality.
+The default `content` comparison requires matching size and File Station's server-side MD5; the modification time is not consulted, so equal bytes whose time moved are not re-sent. Each upload is verified against the destination's own length and File Station's server-side MD5, computed from a fingerprint of the bytes that went onto the wire; the bytes are not transferred back. The paths that read a remote file back in full are the ones whose evidence has to stand on its own: a server-side copy's source and the guard that authorises a mirror deletion. Those require the complete MD5, IEEE CRC32 and SHA-256 fingerprint, and an MD5 agreement alone is never enough to delete or duplicate remote data. A move reads nothing back: it destroys no bytes, so File Station's MD5 of the old file against the new file's live fingerprint, the same evidence a comparison accepts as unchanged, proves it. Explicit `metadata` and `size-only` performance modes provide weaker change detection and do not establish content equality.
 
 For production acceptance, independently download the completed destination through File Station, or wait for a separate Synology Drive client to finish downloading it, and compare every file against the recorded SHA-256 manifest. On Unix, place it at `./acceptance-download` and run:
 
@@ -372,7 +374,7 @@ limited to matching content already present within the one target NAS.
 ## Questions only a real NAS can answer
 
 The File Station mock reproduces what DSM is documented to do. It cannot say what DSM actually does in
-twenty-four places where a safeguard of the client rests on an assumption. Each is a question to put to a
+twenty-eight places where a safeguard of the client rests on an assumption. Each is a question to put to a
 disposable share on the exact DSM build in service, and each answer changes what the client or the
 dashboard can be trusted to do. Run them against a scratch path only, with a throwaway account, and
 record the result in the [acceptance record](#acceptance-record). Where a probe gives an expected
@@ -401,6 +403,9 @@ UP() { # UP /share/folder local-file [extra curl -F options]
    - A time close to now means DSM ignores the field. The client already detects this and reports it
      as `mtime_not_kept` (CLI result, SDK `ExecutionSummary::mtime_not_kept()` and FFI), and a
      `metadata` run will call every such file changed next time. Use `--compare content` there.
+   - It also decides how renames are carried. Content mode only ranks move candidates by time, so a
+     rename is still moved; `metadata` and `size-only` require the time to agree and then move
+     nothing that was uploaded with a time DSM did not keep.
 2. **Can an interrupted overwrite leave a torn file that looks unchanged?** Upload a 2 GB file over an
    existing 2 GB file of the same name with `UP ... --limit-rate 5M`, kill `curl` after about 10
    seconds, then `GI` the path.
@@ -600,6 +605,9 @@ UP() { # UP /share/folder local-file [extra curl -F options]
     - Expected: the first rename fails with 414 and touches neither file; the second succeeds with the
       same inode and modification time and a new change time. A Rename that replaces `y` instead
       means the deposit could publish an overwrite in one step with no gap: report it.
+    - A carried rename rests on the same answers: a moved file whose time DSM did not keep is counted
+      as `mtime_not_kept` and, in `metadata` mode, uploaded again by the next run. Record the
+      creation time (`crtime`) too.
 22. **Is an `Upload` written in place, or staged and renamed?** While a large upload with
     `--limit-rate` runs, list the destination folder and `<volume>/@tmp/webfm` over SSH every 200 ms.
     - A file growing under the final name is an in-place write (a killed upload can tear it); a file
@@ -616,6 +624,33 @@ UP() { # UP /share/folder local-file [extra curl -F options]
     scratch file through File Station's API and look in `#recycle`. If it is there, every overwrite
     the atomic deposit makes leaves the previous version in the recycle bin until its retention
     empties it.
+25. **Is a `CopyMove` with `remove_src=true` inside one share one `rename(2)`?** A rename carried to
+    another folder is this request, without `overwrite`. Move a 2 GB scratch file `a/x` into `b`
+    (`SYNO.FileStation.CopyMove` `start`, version 3, `path=["/share/t/a/x"]`,
+    `dest_folder_path="/share/t/b"`, `remove_src=true`), and `stat -c '%i %Y %W'` it over SSH
+    before and after; stop a second such task after one poll and list both folders.
+    - Expected: the same inode, modification and creation time, done in one poll, and a stopped
+      task leaves the file in one of the two folders, whole. A new inode, a new time or a partial
+      file means the move is a copy and a delete: report it. A move whose time DSM did not keep is
+      counted as `mtime_not_kept`, and a run killed between a move and its rename leaves the old
+      name in the new folder, which the next run carries only if the time was kept.
+26. **What does a `CopyMove` without `overwrite` answer for a name that is taken?** Repeat probe 25
+    with a file already at `b/x`.
+    - Expected: refused, as code 1003 or 1004 on `status` or as 414 on `start`, with both files
+      untouched. The client checks the destination is absent just before the move and treats either
+      refusal as someone else's write (`remote-changed`), but a DSM that overwrites would lose `b/x`:
+      report it at once.
+27. **Does a File Station rename or move keep Synology Drive's history?** On a Drive-indexed share,
+    rename and move a file that has Drive version history and a share link, with File Station's
+    API, then open it in Drive and in a Drive client.
+    - Expected: the history and the link follow the file, and a Drive client sees a rename or a move
+      rather than a deletion and a new file. Otherwise a carried rename still keeps the bytes but
+      loses what Drive knew about them, which an upload of the new name loses too.
+28. **Is a carried move faster than an upload over this connection?** Over the connection in service
+    (a QuickConnect relay is the slow case), time one `SYNO.FileStation.MD5` task plus one
+    `CopyMove` of a 100 KiB file against an upload of the same file.
+    - Either way a move is made: it is what keeps the old name from staying as a duplicate. The
+      answer says whether a small cross-folder move also saves time, or only the duplicate.
 
 ## Acceptance record
 
@@ -625,7 +660,7 @@ Production approval should retain evidence for all of the following:
 - local source, routing-only, authenticated target, and disposable write-probe results;
 - password and, when applicable, TOTP under the scheduler identity;
 - reviewed additive plans and externally verified file hashes;
-- one unique cross-parent, same-basename move planned as exactly one server copy with zero upload bytes;
+- one cross-parent rename planned and carried as exactly one server-side move, with zero upload bytes, zero deletions and the old path gone;
 - Synology Drive indexing visibility;
 - successful bounded retry and failed-job alert delivery;
 - deletion containment with the sibling canary preserved;
