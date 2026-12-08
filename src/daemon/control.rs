@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use super::changes::{
     Admit, ArmSpec, BackendReports, ChangeEvent, ChangeSink, ChangeSource, ChangeSourceFactory,
-    Depth, DirtySet, ScopeElem, bound_detail,
+    DIRTY_CAP, Depth, DirtySet, ScopeElem, bound_detail,
 };
 use super::converged::{self, CheckJob, Outcome as CheckOutcome};
 use super::events::{ActivityRow, EventSink, LogEvent};
@@ -3839,6 +3839,7 @@ impl Control {
                 depth,
             } => {
                 let mut named = None;
+                let mut overflowed = false;
                 if let Some(entry) = self.routines.get_mut(&routine) {
                     // The core is started with `--no-delete` when the routine does
                     // not allow deletion, so a removal can only be news to a
@@ -3849,6 +3850,23 @@ impl Control {
                         // and a run scoped to it would fail as `scope_not_found`.
                         if depth == Depth::Recursive {
                             entry.dirty.forget_below(&dir);
+                        } else if let Ok(Some(Routine {
+                            mode: Mode::Realtime { debounce, .. },
+                            ..
+                        })) = &entry.routine
+                        {
+                            let debounce = *debounce;
+                            // A shallow removal names a folder that still exists (a removed
+                            // directory is its parent's, and its own event forgets it above).
+                            // It rides: where a file went when a tool copied it elsewhere and
+                            // deleted the original is the only place its old name can be
+                            // found, but a removal alone starts no run.
+                            if entry
+                                .dirty
+                                .mark_rider(&dir, now, Duration::from_secs(debounce))
+                            {
+                                overflowed = true;
+                            }
                         }
                         entry.ignored_deletes += 1;
                         if entry
@@ -3862,6 +3880,18 @@ impl Control {
                         entry.dirty.mark(&dir, depth, now);
                         entry.trigger_seen = Some(wall);
                     }
+                }
+                if overflowed {
+                    self.log(
+                        Level::Warn,
+                        "scheduler",
+                        "routine_riders_overflow",
+                        format!(
+                            "profile={routine} reason=removal_folders_over_cap cap={} dir={}                              effect=next_run_reads_whole_tree",
+                            DIRTY_CAP,
+                            sanitize_detail(&dir, 120)
+                        ),
+                    );
                 }
                 if let Some(total) = named {
                     self.activity(

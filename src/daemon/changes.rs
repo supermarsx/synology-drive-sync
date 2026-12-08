@@ -119,6 +119,9 @@ pub(crate) trait ChangeSource: Send {
 /// The most directories a dirty set names before it collapses to "whole tree".
 pub(crate) const DIRTY_CAP: usize = 1024;
 
+/// The longest a rider waits for a run: the ceiling's own maximum.
+const RIDER_MAX_AGE: Duration = Duration::from_secs(3600);
+
 /// `min(3600, max(4 x debounce, debounce + 60))`.
 pub(crate) fn ceiling(debounce: Duration) -> Duration {
     (debounce * 4)
@@ -172,6 +175,12 @@ fn is_ancestor(ancestor: &str, path: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DirtySet {
     pub(crate) dirs: BTreeMap<String, Depth>,
+    /// Folders a removal was seen in, by a routine that cannot delete: they name where a
+    /// renamed-by-copy file may have come from. They never make the set pending, due or
+    /// non-empty; they join the scope (shallow) of a run something else makes due.
+    pub(crate) riders: BTreeMap<String, Instant>,
+    /// More riders than the cap came: the run that rides them reads the whole tree.
+    pub(crate) riders_overflowed: bool,
     pub(crate) whole_tree: bool,
     pub(crate) first_seen: Option<Instant>,
     pub(crate) last_event: Option<Instant>,
@@ -197,8 +206,33 @@ impl DirtySet {
                 self.whole_tree = true;
             }
         }
+        self.riders
+            .retain(|_, at| now.duration_since(*at) < RIDER_MAX_AGE);
         self.first_seen.get_or_insert(now);
         self.last_event = Some(now);
+    }
+
+    /// A removal in `dir` (an existing folder) for a routine that cannot delete: `dir` joins the
+    /// scope of the next run as a shallow element, but this alone starts nothing. Riders that
+    /// waited longer than the debounce with no change pending are dropped first: they belong to
+    /// a run that never came. Past the cap the run that takes them reads the whole tree.
+    /// Returns whether this rider overflowed the cap (the caller says so in the log).
+    pub(crate) fn mark_rider(&mut self, dir: &str, now: Instant, debounce: Duration) -> bool {
+        if self.whole_tree {
+            return false;
+        }
+        if self.dirs.is_empty() {
+            self.riders
+                .retain(|_, at| now.duration_since(*at) < debounce);
+            self.riders_overflowed = false;
+        }
+        self.riders.insert(dir.trim_matches('/').to_owned(), now);
+        if self.riders.len() + self.dirs.len() > DIRTY_CAP {
+            self.riders.clear();
+            self.riders_overflowed = true;
+            return true;
+        }
+        false
     }
 
     /// A directory that no longer exists, for a routine that cannot delete: whatever was marked
@@ -213,10 +247,13 @@ impl DirtySet {
         }
         self.dirs
             .retain(|path, _| path != dir && !is_ancestor(dir, path));
+        self.riders
+            .retain(|path, _| path != dir && !is_ancestor(dir, path));
     }
 
     pub(crate) fn mark_whole_tree(&mut self, now: Instant) {
         self.dirs.clear();
+        self.riders.clear();
         self.whole_tree = true;
         self.first_seen.get_or_insert(now);
         self.last_event = Some(now);
@@ -250,14 +287,21 @@ impl DirtySet {
         if self.whole_tree || self.dirs.is_empty() || self.dirs.get("") == Some(&Depth::Recursive) {
             return Vec::new();
         }
+        if self.riders_overflowed || self.dirs.len() + self.riders.len() > DIRTY_CAP {
+            // The riders do not fit: today's whole-tree fallback.
+            return Vec::new();
+        }
+        let mut all = self.dirs.clone();
+        for rider in self.riders.keys() {
+            all.entry(rider.clone()).or_insert(Depth::Shallow);
+        }
         let recursive: Vec<&str> = self
             .dirs
             .iter()
             .filter(|(_, depth)| **depth == Depth::Recursive)
             .map(|(path, _)| path.as_str())
             .collect();
-        self.dirs
-            .iter()
+        all.iter()
             .filter(|(path, _)| !recursive.iter().any(|r| is_ancestor(r, path)))
             .map(|(path, depth)| ScopeElem {
                 path: path.clone(),
@@ -274,6 +318,7 @@ impl DirtySet {
         }
         if other.whole_tree {
             self.dirs.clear();
+            self.riders.clear();
             self.whole_tree = true;
         } else if !self.whole_tree {
             for (dir, depth) in other.dirs {
@@ -284,6 +329,11 @@ impl DirtySet {
                 self.dirs.clear();
                 self.whole_tree = true;
             }
+            for (dir, at) in other.riders {
+                let slot = self.riders.entry(dir).or_insert(at);
+                *slot = (*slot).max(at);
+            }
+            self.riders_overflowed |= other.riders_overflowed;
         }
         self.first_seen = match (self.first_seen, other.first_seen) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -621,6 +671,35 @@ mod tests {
             reports.admit(Inotify, Fine, "3 directories watched"),
             Admit::Log { previous: None }
         ));
+    }
+
+    #[test]
+    fn riders_join_the_scope_but_never_make_the_set_pending() {
+        let now = Instant::now();
+        let deb = Duration::from_secs(5);
+        let mut set = DirtySet::default();
+        set.mark_rider("a", now, deb);
+        assert!(set.is_empty() && !set.due(now + deb * 10, deb));
+        assert_eq!(set.due_at(deb), None);
+        set.mark("b", Depth::Shallow, now);
+        let paths: Vec<_> = set.scope_set().into_iter().map(|e| e.label()).collect();
+        assert_eq!(paths, ["a:shallow", "b:shallow"]);
+        set.forget_below("a");
+        assert_eq!(set.scope_set().len(), 1);
+    }
+
+    #[test]
+    fn too_many_riders_read_the_whole_tree_and_say_so() {
+        let now = Instant::now();
+        let deb = Duration::from_secs(5);
+        let mut set = DirtySet::default();
+        let mut said = false;
+        for n in 0..=DIRTY_CAP {
+            said |= set.mark_rider(&format!("d{n}"), now, deb);
+        }
+        assert!(said);
+        set.mark("x", Depth::Shallow, now);
+        assert!(set.scope_set().is_empty());
     }
 
     #[test]
