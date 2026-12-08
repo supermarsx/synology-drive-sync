@@ -98,6 +98,8 @@ test("percent-decoding is exact and refuses to decode what would break a line", 
   const line = '{"level":"warn","event":"entry.deferred","path":"/x/caf%C3%A9","reason":"source-changed"}';
   assert.equal(decodeLogPaths(line), '{"level":"warn","event":"entry.deferred","path":"/x/café","reason":"source-changed"}');
   assert.equal(decodeLogPaths("not json path"), "not json path");
+  const moved = '{"level":"info","event":"entry.moved","path":"/x/new%20name.pdf","from":"/x/old%20name.pdf","tier":"rename-identity"}';
+  assert.equal(decodeLogPaths(moved), '{"level":"info","event":"entry.moved","path":"/x/new name.pdf","from":"/x/old name.pdf","tier":"rename-identity"}');
 });
 
 test("scan-limited logs say that older history was not scanned", async () => {

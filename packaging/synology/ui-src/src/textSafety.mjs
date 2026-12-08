@@ -79,24 +79,35 @@ export function decodePercentPath(value) {
   });
 }
 
-/** A sync.log JSON line with its "path" member decoded for display. */
+/**
+ * A sync.log JSON line with its path members decoded for display: "path" names the entry,
+ * and "from" names where an `entry.moved` record's move took it from.
+ */
 export function decodeLogPaths(line) {
   if (typeof line !== "string") return "";
   // No regular expression here on purpose: validate_spk.py's string-literal scan of
   // the bundle is lexical, and a quote inside a regex literal derails it.
-  const marker = '"path":"';
+  const markers = ['"path":"', '"from":"'];
   let out = "";
-  let from = 0;
+  let cursor = 0;
   for (;;) {
-    const start = line.indexOf(marker, from);
+    let start = -1;
+    let marker = "";
+    for (const candidate of markers) {
+      const at = line.indexOf(candidate, cursor);
+      if (at >= 0 && (start < 0 || at < start)) {
+        start = at;
+        marker = candidate;
+      }
+    }
     if (start < 0) break;
     const valueStart = start + marker.length;
     const end = line.indexOf('"', valueStart);
     if (end < 0) break;
     const value = line.slice(valueStart, end);
     // A value holding an escape is left alone: it is not the package's encoding.
-    out += line.slice(from, valueStart) + (value.includes("\\") ? value : decodePercentPath(value));
-    from = end;
+    out += line.slice(cursor, valueStart) + (value.includes("\\") ? value : decodePercentPath(value));
+    cursor = end;
   }
-  return out + line.slice(from);
+  return out + line.slice(cursor);
 }
