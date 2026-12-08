@@ -3445,8 +3445,8 @@ fn rename_outcome(
         format!("{renamed_from} was left as it is")
     } else {
         format!(
-            "the file is left at {renamed_from}, where the next run carries it as a same-folder \
-             rename"
+            "the file is left at {renamed_from}: a mirror run carries it as a same-folder rename; \
+             without --delete it is kept there and the new name is uploaded"
         )
     };
     match result {

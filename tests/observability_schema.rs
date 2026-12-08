@@ -720,13 +720,7 @@ fn strict_schema_rejects_missing_or_unknown_server_copy_fields() {
 fn strict_schema_requires_a_known_change_reason_on_creates_and_uploads() {
     let schema: Value = serde_json::from_str(SCHEMA_TEXT).expect("schema must be valid JSON");
 
-    for reason in [
-        "missing-remote",
-        "size-differs",
-        "mtime-differs",
-        "content-differs",
-        "type-replaced",
-    ] {
+    for reason in synology_drive_sync::plan::ChangeReason::ALL.map(|reason| reason.as_str()) {
         let mut plan = representative_plan();
         plan["actions"]["uploads"][0]["reason"] = json!(reason);
         plan["actions"]["creates"][0]["reason"] = json!(reason);
@@ -743,6 +737,30 @@ fn strict_schema_requires_a_known_change_reason_on_creates_and_uploads() {
         .unwrap()
         .remove("reason");
     assert!(validate(&schema, &schema, &missing, "$").is_err());
+}
+
+/// The published change-reason vocabulary and the core's closed enum are one list, in either
+/// direction: `forced` and the two digest-unavailable reasons were written but refused by the schema.
+#[test]
+fn schema_change_reasons_match_the_core_enum_exactly() {
+    use synology_drive_sync::plan::ChangeReason;
+    let schema: Value = serde_json::from_str(SCHEMA_TEXT).expect("schema must be valid JSON");
+    let published = schema["$defs"]["changeReason"]["enum"]
+        .as_array()
+        .expect("changeReason is an enum")
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .expect("reason tokens are strings")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let core = ChangeReason::ALL
+        .iter()
+        .map(|reason| reason.as_str().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(published, core);
 }
 
 /// The published reason vocabulary and the core's closed enum are one list, in either direction.

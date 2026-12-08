@@ -479,6 +479,18 @@ pub enum ChangeReason {
 }
 
 impl ChangeReason {
+    /// Every reason, in declaration order: the published schema's `changeReason` enum is this list.
+    pub const ALL: [Self; 8] = [
+        Self::MissingRemote,
+        Self::SizeDiffers,
+        Self::MtimeDiffers,
+        Self::ContentDiffers,
+        Self::LocalDigestUnavailable,
+        Self::RemoteDigestUnavailable,
+        Self::TypeReplaced,
+        Self::Forced,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MissingRemote => "missing-remote",

@@ -3887,7 +3887,7 @@ impl Control {
                         "scheduler",
                         "routine_riders_overflow",
                         format!(
-                            "profile={routine} reason=removal_folders_over_cap cap={} dir={}                              effect=next_run_reads_whole_tree",
+                            "profile={routine} reason=removal_folders_over_cap cap={} dir={} effect=next_run_reads_whole_tree",
                             DIRTY_CAP,
                             sanitize_detail(&dir, 120)
                         ),

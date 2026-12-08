@@ -1189,7 +1189,6 @@ impl EvidenceSource for IndexSession {
     }
 }
 
-/// Which bound field differs, named.
 /// What a stored pair says about its local twin and its NAS file, for rename evidence.
 fn twin_record(record: &PairRecord) -> crate::plan::TwinRecord {
     crate::plan::TwinRecord {
@@ -1203,6 +1202,7 @@ fn twin_record(record: &PairRecord) -> crate::plan::TwinRecord {
     }
 }
 
+/// Which bound field differs, named.
 fn binding_mismatch(stored: &Binding, current: &Binding) -> Option<String> {
     let differs = |field: &str, was: &str, now: &str| {
         Some(format!(

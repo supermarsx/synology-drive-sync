@@ -151,7 +151,10 @@
         "size-differs",
         "mtime-differs",
         "content-differs",
-        "type-replaced"
+        "local-digest-unavailable",
+        "remote-digest-unavailable",
+        "type-replaced",
+        "forced"
       ]
     },
     "contentMd5": {
