@@ -10,21 +10,28 @@ lists its own commits.
 
 - **Renames and moves are carried on the NAS.** A file renamed or moved in the source used to be
   uploaded in full under its new name, and without `--delete` the old name stayed on the NAS as a
-  duplicate. Now, when File Station's server-side MD5 of a NAS file nothing local pairs with equals the
-  new file's, the run moves that file to the new name instead: one File Station `Rename` in the same
-  folder, one `CopyMove` with `remove_src` to another folder, or both for another folder and name.
-  Nothing is downloaded for the proof and nothing is uploaded. **`delete = false` no longer keeps the
-  old name when the content is proven equal**: the old name becomes the new one, so no duplicate is
-  left. A move is never counted as a deletion (`max-delete`, `--max-total-delete` and the empty-source
-  guard ignore it). A rename that cannot be carried is uploaded and named with its cause in the plan,
-  the result (`moved`, `move_fallbacks`, `move_sources_kept`) and the event log
-  (`entry.move_fallback`); under `--delete` the old file of a move that fell back is kept for the next
-  run, which deletes it. See [Renames and moves](configuration/safety.md#renames-and-moves).
+  duplicate. Now the run moves the old NAS file to the new name instead (one File Station `Rename` in
+  the same folder, one `CopyMove` with `remove_src` to another folder, or both), proven by File
+  Station's server-side MD5 against the new file's live fingerprint: nothing is downloaded or uploaded.
+  **Without `--delete`, the old name no longer stays when the source shows it was renamed or moved
+  away**: the verified-pair index (`--pair-index`, Unix only; the DSM package's default daemon
+  engine passes it) recorded the old name's local copy, which is gone, and the new file is that file
+  (`rename-identity`) or a copy of it that kept its time (`copy-then-delete`). **A file that was already remote-only is never
+  renamed away** without `--delete`, however equal its content: an archive, a template's twin, a
+  deliberate duplicate are kept, and the new file is uploaded and counted under `moves_declined`. On
+  Windows, without the index, and in `metadata` or `size-only` mode nothing is moved without
+  `--delete`. With `--delete`, content alone moves a file (`content`). A move is never counted as a
+  deletion (`max-delete`, `--max-total-delete` and the empty-source guard ignore it). Each move names
+  its tier; a rename that cannot be carried is uploaded and named with its cause in the plan, the
+  result (`moved`, `moved_by_tier`, `move_fallbacks`, `move_sources_kept`, `moves_declined`) and the
+  event log (`entry.move_fallback`). See
+  [Renames and moves](configuration/safety.md#renames-and-moves).
 - **SDK: `PlanOperation` and `MutationEvent` gained variants and are now `#[non_exhaustive]`**
-  (`PlanOperation::MoveRemoteContent`; `MutationEvent::Moved`, `MoveFallbackUploaded` and
-  `MoveSourceKept`). A `match` on either needs a wildcard arm. `PlanSummary` gains `moves()` and
-  `move_fallbacks()`, `ExecutionSummary` gains `moved()`, `move_fallbacks()` and
-  `move_sources_kept()`.
+  (`PlanOperation::MoveRemoteContent`; `MutationEvent::Moved` with its `tier`,
+  `MoveFallbackUploaded` and `MoveSourceKept`). A `match` on either needs a wildcard arm.
+  `PlanSummary` gains `moves()`, `move_fallbacks()` and `moves_declined()`, `ExecutionSummary` gains
+  `moved()`, `move_fallbacks()` and `move_sources_kept()`. The SDK keeps no verified-pair index, so it
+  moves a file only for a run that deletes.
 - **File uploads are crash-atomic** (`deposit = "atomic"`, the default). Each file is uploaded to
   a temporary `~sdsync-part-` name in its own folder, verified there (length, modification time and
   File Station's MD5) and only then renamed to its final name, so a crash, `kill -9`, power loss or

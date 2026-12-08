@@ -70,6 +70,7 @@ fn mirror(source: &Path, remote: &RemoteInventory) -> SyncPlan {
             compare: CompareMode::Metadata,
             server_copy: false,
             server_rename: false,
+            rename_evidence: Default::default(),
             scope: Scope::root(),
         },
     )

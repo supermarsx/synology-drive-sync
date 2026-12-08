@@ -61,9 +61,12 @@ the NAS did not keep, so a `metadata` comparison will see them changed next run)
 `copy_fallbacks()`, `deletes_skipped()`, `kept_deletes_uploaded()`, `renamed()`, `moved()` (renames
 and moves carried on the NAS instead of uploaded), `move_fallbacks()` (planned moves uploaded instead,
 also in `uploaded()`) and `move_sources_kept()` (sources a mirror run kept because their move fell
-back; the next run deletes them). Each move is a `MutationEvent::Moved`, each fallback a
+back; the next run deletes them). Each move is a `MutationEvent::Moved` with its `tier`, each fallback a
 `MutationEvent::MoveFallbackUploaded` with its cause, each kept source a `MutationEvent::MoveSourceKept`.
-`MutationEvent` and `PlanOperation` are `#[non_exhaustive]`: match them with a wildcard arm.
+`MutationEvent` and `PlanOperation` are `#[non_exhaustive]`: match them with a wildcard arm. The SDK
+keeps no verified-pair index, so it cannot tell a renamed file from an archive: without deletion it
+uploads and counts the file in `PlanSummary::moves_declined()` (`no-rename-evidence`), and only a run
+that deletes moves a file, on content proof alone (`tier` `content`).
 `SyncOutcome::incomplete_listings()` names the NAS folders DSM listed short, where no deletion was
 made. `SyncOutcome::recovered()` reports the
 retries, re-authentications, keepalive failures and unconfirmed server tasks the engine absorbed; the

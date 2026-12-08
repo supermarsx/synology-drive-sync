@@ -635,6 +635,7 @@ pub struct PlanSummary {
     renames: usize,
     moves: usize,
     move_fallbacks: Vec<MoveFallbackPath>,
+    moves_declined: std::collections::BTreeMap<&'static str, usize>,
     skipped: Vec<SkippedPath>,
     /// See [`Self::link_guard_unchecked`].
     link_guard_unchecked: usize,
@@ -755,6 +756,14 @@ impl PlanSummary {
         &self.move_fallbacks
     }
 
+    /// New local files uploaded rather than moved because nothing tied a remote-only file to them,
+    /// counted by cause (`local-twin-present`, `archived-remote-only`, `fresh-copy`,
+    /// `remote-changed-since-verified`, `no-rename-evidence`). The SDK keeps no verified-pair index,
+    /// so without deletion every such file is `no-rename-evidence`.
+    pub fn moves_declined(&self) -> &std::collections::BTreeMap<&'static str, usize> {
+        &self.moves_declined
+    }
+
     /// How many NAS folders this run listed without a real path to check their entries against,
     /// so links inside them could not be detected: a NAS link there is synced and deleted
     /// through like a folder (G-11). Zero means the link guard ran everywhere it was needed. A
@@ -864,9 +873,12 @@ pub enum MutationEvent {
         to_remote_path: String,
     },
     /// A local rename or move carried on the NAS instead of an upload: nothing crossed the wire.
+    /// `tier` is what tied the new file to the NAS file: `rename-identity`, `copy-then-delete` or
+    /// `content` (a mirror run only).
     Moved {
         from_remote_path: String,
         to_remote_path: String,
+        tier: &'static str,
     },
     /// A planned move uploaded instead, before any bytes moved, and why (`cause`: `old-name-back`,
     /// `source-changed`, `move-failed` or `comma-ambiguous`).
@@ -1563,6 +1575,10 @@ impl Engine {
                 server_rename,
                 // The SDK always plans the whole tree; scoping is a command-line concern.
                 scope: plan::Scope::root(),
+                // The SDK keeps no verified-pair index, so nothing tells a renamed file from an
+                // archive: under `delete = false` no remote-only file is moved
+                // (`no-rename-evidence`); a mirror run moves on content proof alone.
+                rename_evidence: plan::RenameEvidence::default(),
             };
             // The same digest pass, with the same per-path deferral, as the command line.
             let content = request.comparison == Comparison::Content;
@@ -1587,6 +1603,7 @@ impl Engine {
                     delete: options.delete,
                     incomplete: &incomplete_directories,
                     scope: &options.scope,
+                    rename_evidence: &options.rename_evidence,
                 },
                 None,
                 cancellation,
@@ -2013,6 +2030,7 @@ fn reconciliation_plan(
             delete: run_options.delete,
             incomplete: &scanned.incomplete_directories,
             scope: &run_options.scope,
+            rename_evidence: &run_options.rename_evidence,
         },
         Some(&mut carry),
         cancellation,
@@ -2087,7 +2105,7 @@ fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
         remote_path: action.to_remote_path.clone(),
         source: Some(action.from_remote_path.clone()),
         bytes: 0,
-        reason: action.steps.as_str().to_owned(),
+        reason: format!("{} ({})", action.steps.as_str(), action.tier.as_str()),
     }));
     changes.extend(plan.copies.iter().map(|action| PlannedChange {
         operation: PlanOperation::CopyRemoteContent,
@@ -2130,6 +2148,13 @@ fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
         upload_bytes: plan.upload_bytes,
         renames: plan.renames.len(),
         moves: plan.moves.len(),
+        moves_declined: plan.moves_declined.iter().fold(
+            std::collections::BTreeMap::new(),
+            |mut counts, decline| {
+                *counts.entry(decline.cause.as_str()).or_default() += 1;
+                counts
+            },
+        ),
         move_fallbacks: plan
             .move_fallbacks
             .iter()
@@ -2215,9 +2240,11 @@ fn mutation_event(event: ExecutionEvent) -> MutationEvent {
         ExecutionEvent::Moved {
             from_remote_path,
             to_remote_path,
+            tier,
         } => MutationEvent::Moved {
             from_remote_path,
             to_remote_path,
+            tier: tier.as_str(),
         },
         ExecutionEvent::MoveFallbackUploaded {
             relative,

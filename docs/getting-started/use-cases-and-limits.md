@@ -100,7 +100,7 @@ Comparison is independent of the operation:
 
 | Mode | A same-path file matches when | Trade-off |
 | --- | --- | --- |
-| `content` | Size and server-side MD5 match; modification time alone never triggers an upload. Deletion and server-copy guards need the full MD5/CRC32/SHA-256 fingerprint; a rename or move is carried on the NAS when size and server-side MD5 prove it | Safest and default; one server-side MD5 per same-size file, streams remote bytes only for those guards, and verifies uploads |
+| `content` | Size and server-side MD5 match; modification time alone never triggers an upload. Deletion and server-copy guards need the full MD5/CRC32/SHA-256 fingerprint; a rename or move is carried on the NAS when its server-side MD5 proves it and (without deletion) the verified-pair index shows it | Safest and default; one server-side MD5 per same-size file, streams remote bytes only for those guards, and verifies uploads |
 | `metadata` | Size and whole-second mtime match (floor or rounded) | Faster, but can miss equal-size changes within the same second |
 | `size-only` | Size matches | Fastest and weakest; no content verification |
 

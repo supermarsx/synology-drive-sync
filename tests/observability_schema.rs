@@ -1,3 +1,6 @@
+// The result documents below are long enough to exceed `json!`'s default recursion limit.
+#![recursion_limit = "256"]
+
 // The shared mock exposes one API surface for the whole suite; this binary drives only the
 // slice it needs to reach every schema-governed emitter offline.
 #[allow(dead_code)]
@@ -223,6 +226,22 @@ fn copy_fields() -> Value {
     })
 }
 
+/// A result's `moved_by_tier` with nothing moved.
+fn no_moves_by_tier() -> Value {
+    json!({"rename-identity": 0, "copy-then-delete": 0, "content": 0})
+}
+
+/// A `moves_declined` with nothing declined.
+fn no_moves_declined() -> Value {
+    json!({
+        "local-twin-present": 0,
+        "archived-remote-only": 0,
+        "fresh-copy": 0,
+        "remote-changed-since-verified": 0,
+        "no-rename-evidence": 0,
+    })
+}
+
 fn move_fields() -> Value {
     json!({
         "from_relative": "draft/report.bin",
@@ -234,6 +253,7 @@ fn move_fields() -> Value {
         "steps": "move-then-rename",
         "intermediate_remote_path": "/team/export/final/report.bin",
         "proof": "md5",
+        "tier": "rename-identity",
         "source_snapshot_guard": snapshot("file", 4096, None, true),
         "verified_upload_fallback": "only-before-bytes-move",
     })
@@ -279,6 +299,13 @@ fn representative_plan() -> Value {
             "from_relative": "older/payload.bin",
             "cause": "content-differs",
         }],
+        "moves_declined": {
+            "local-twin-present": 1,
+            "archived-remote-only": 2,
+            "fresh-copy": 0,
+            "remote-changed-since-verified": 0,
+            "no-rename-evidence": 0,
+        },
         "move_sources_kept": [{
             "relative": "older/kept.bin",
             "remote_path": "/team/export/older/kept.bin",
@@ -377,6 +404,8 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "deleted": 2,
                 "renamed": 1,
                 "moved": 0,
+                "moved_by_tier": no_moves_by_tier(),
+                "moves_declined": no_moves_declined(),
                 "move_fallbacks": 0,
                 "move_sources_kept": [],
                 "deletes_skipped": 1,
@@ -479,6 +508,8 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "deleted": 2,
                 "renamed": 0,
                 "moved": 0,
+                "moved_by_tier": no_moves_by_tier(),
+                "moves_declined": no_moves_declined(),
                 "move_fallbacks": 0,
                 "move_sources_kept": [],
                 "deletes_skipped": 0,
@@ -509,6 +540,8 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "deleted": 0,
                 "renamed": 0,
                 "moved": 0,
+                "moved_by_tier": no_moves_by_tier(),
+                "moves_declined": no_moves_declined(),
                 "move_fallbacks": 0,
                 "move_sources_kept": [],
                 "deletes_skipped": 0,
@@ -561,6 +594,8 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "deleted": 0,
                 "renamed": 0,
                 "moved": 0,
+                "moved_by_tier": no_moves_by_tier(),
+                "moves_declined": no_moves_declined(),
                 "move_fallbacks": 0,
                 "move_sources_kept": [],
                 "deletes_skipped": 0,
@@ -622,7 +657,7 @@ fn strict_schema_pins_the_deferral_vocabulary() {
         "kind": "completion",
         "result": {
             "changed": false, "uploaded": 0, "server_copied": 0, "upload_bytes": 0,
-            "directories_created": 0, "deleted": 0, "renamed": 0, "moved": 0, "move_fallbacks": 0, "move_sources_kept": [], "deletes_skipped": 0,
+            "directories_created": 0, "deleted": 0, "renamed": 0, "moved": 0, "moved_by_tier": no_moves_by_tier(), "moves_declined": no_moves_declined(), "move_fallbacks": 0, "move_sources_kept": [], "deletes_skipped": 0,
             "kept_deletes_uploaded": 0, "changed_during_run": 0, "failed": false,
             "outcome": "partial", "deferred": [], "link_guard_unchecked": 0, "mtime_not_kept": 0, "skipped": 0, "incomplete_listings": 0, "incomplete_listing_folders": [], "recovered": {"retries": 0, "reauthentications": 0, "reauthentication_failures": 0, "keepalive_failures": 0, "server_tasks_not_stopped": 0, "server_copy_fallbacks": 0}, "request_floor": {"session_touches_skipped": 0, "getinfo_batches": 0, "getinfo_requests_saved": 0, "getinfo_batch_fallbacks": 0, "ancestor_cache_hits": 0, "list_waves_parallel": 0, "list_folders_parallel": 0, "md5_lanes": 4, "md5_lanes_widened": 0, "md5_lanes_narrowed": 0, "dns_lookups": 1, "dns_reused": 0, "dns_pins_dropped": 0}, "elapsed_ms": 1,
         },
@@ -661,6 +696,7 @@ fn strict_schema_rejects_missing_or_unknown_server_copy_fields() {
         ("/plan/actions/moves/0/proof", json!("crc32")),
         ("/plan/move_fallbacks/0/cause", json!("ambiguous")),
         ("/plan/move_sources_kept/0/cause", json!("deleted")),
+        ("/plan/actions/moves/0/tier", json!("hunch")),
     ] {
         let mut invalid = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
         *invalid.pointer_mut(pointer).unwrap() = value;
@@ -669,6 +705,9 @@ fn strict_schema_rejects_missing_or_unknown_server_copy_fields() {
             "{pointer} accepted an unknown value"
         );
     }
+    let mut unknown_cause = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
+    unknown_cause["plan"]["moves_declined"]["archived"] = json!(1);
+    assert!(validate(&schema, &schema, &unknown_cause, "$").is_err());
     let mut no_fallbacks = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
     no_fallbacks["plan"]
         .as_object_mut()

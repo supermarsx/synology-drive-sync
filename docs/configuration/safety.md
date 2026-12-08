@@ -24,36 +24,57 @@ destination.
 ## Renames and moves
 
 A file renamed or moved locally is a new local name the NAS lacks, and an old NAS name nothing local
-pairs with. When File Station's server-side MD5 of that old NAS file equals the MD5 of the new
-file's live local fingerprint, the run moves the NAS file to the new name instead of uploading it:
-one File Station `Rename` in the same folder, one `CopyMove` with `remove_src` to another folder, or
-the `CopyMove` and then the `Rename` for another folder and another name. Nothing is downloaded for
-the proof, and no byte crosses the wire for the move. This holds with and without `--delete`: under
-`delete = false` the old name no longer stays behind as a duplicate of the new one.
+pairs with. The run can move that NAS file to the new name instead of uploading the new file: one
+File Station `Rename` in the same folder, one `CopyMove` with `remove_src` to another folder, or the
+`CopyMove` and then the `Rename` for another folder and another name. No byte crosses the wire for
+the move, and a move is never a deletion: `max-delete`, `--max-total-delete` and the empty-source
+guard do not count it.
 
-- A move is never a deletion. It is not counted by `max-delete`, `--max-total-delete` or the
-  empty-source guard.
+Content alone does not say a file was renamed. Small notes, text files and templates often share
+their bytes, and without `--delete` a remote-only file is often an archive kept on purpose. So which
+NAS file may be moved depends on the run:
+
+- **Without `--delete`, a file that was already remote-only is never renamed away.** A NAS file is
+  moved only when the [verified-pair index](../pair-index.md) shows that its own local copy was renamed
+  or moved away since the last run: the index recorded that local copy when it last proved the pair,
+  and it is gone now. Then either the new file is that very file (`rename-identity`: the same device
+  and inode, size and modification time; a `rename(2)`), or it is a copy of it that kept its time
+  (`copy-then-delete`: another inode, the same size and modification time to the second, as a copy
+  across volumes, an SMB client or `mv` across filesystems leaves it), and the NAS file is still as the
+  index verified it. Anything else is uploaded and the NAS file kept, and the plan and the result count
+  why under `moves_declined`: `local-twin-present` (a file the source still holds has the content: a
+  deliberate duplicate), `archived-remote-only` (no record: it was already remote-only),
+  `fresh-copy` (its local copy went away, but the new file is another inode with another time, such as
+  a new file from a template), `remote-changed-since-verified`, or `no-rename-evidence` (no index).
+  One `info: moves-declined` line per run sums them; `-v` names each file.
+- **The index is Unix only, and on only with `--pair-index`** (the DSM package's default daemon
+  engine passes it). On Windows, without the index, and in `metadata` or `size-only` mode, which keep
+  no index, nothing is moved without `--delete`: renamed files are uploaded as before, and a moved
+  file of 8 MiB or more may still be a verified server-side copy.
+- **With `--delete`**, a mirror deletes a remote-only file anyway, so content alone moves it (`content`).
+  A file tied by the index still ranks first.
+
+In every case the proof is File Station's server-side MD5 of the NAS file against the MD5 of the new
+file's live local fingerprint; the index only selects, and nothing is downloaded for the proof.
+
 - Candidates are NAS files of the new file's size that nothing local pairs with, outside every
-  excluded, DSM-managed or skipped path. The same name ranks first, then an agreeing modification
-  time, then the same folder; at most four are proven per file, and at most 4096 per run.
-  `metadata` and `size-only` also require an agreeing time, so the moved file compares unchanged
-  next run. `force` moves nothing.
+  excluded, DSM-managed or skipped path. They rank by tier, then the same name, then an agreeing
+  modification time, then the same folder; at most four are proven per file, and at most 4096 per run,
+  every file's best candidate first. `metadata` and `size-only` also require the NAS time to agree, so
+  the moved file compares unchanged next run. `force` moves nothing.
 - Candidates proven equal hold the same bytes, so several of them are not an ambiguity; each NAS file
-  is moved to one new file at most.
-- Before it moves, the run checks the NAS file is still what it proved and the new name (and the old
-  name in a new folder, which a move to a new folder and name passes through) is still free. A move
-  that cannot be made before any byte moves is uploaded instead, in the same run, and named with its
-  cause in the plan, the result (`move_fallbacks`) and the event log (`entry.move_fallback`). Under
-  `--delete` its old NAS file is then kept for the next mirror run, which deletes it under the usual
-  guard (`move-fell-back-delete-next-run`).
-- A renamed folder is carried file by file; under `delete = false` its emptied old folder stays.
+  is moved to one new file at most, and each new file takes one, a rename by identity first.
+- Before it moves, the run checks the NAS file is still what it proved, the old name is still absent
+  locally, and the new name (and the old name in a new folder, which a move to a new folder and name
+  passes through) is still free. A move that cannot be made before any byte moves is uploaded instead,
+  in the same run, and named with its cause in the plan and result (`move_fallbacks`) and the event log
+  (`entry.move_fallback`). Under `--delete` its old NAS file is then kept for the next mirror run,
+  which deletes it under the usual guard (`move-fell-back-delete-next-run`).
+- Each move names its tier in the plan (`tier`) and the result counts them (`moved_by_tier`).
+- A renamed folder is carried file by file; without `--delete` its emptied old folder stays.
   Case-only renames are unchanged (see [Local and SMB sources](../local-and-smb-sources.md)).
 - Without File Station `Rename` (or `CopyMove`, for another folder) a renamed file is uploaded, named
-  `rename-unsupported`. A DSM without `Rename` still makes a verified server-side copy of a moved
-  file of 8 MiB or more.
-
-Content correspondence is stateless. Every run rebuilds it from current local and remote state; no
-persistent path/hash database can become stale.
+  `rename-unsupported`.
 
 ## Exclusions
 

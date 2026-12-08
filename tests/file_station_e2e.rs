@@ -2855,11 +2855,8 @@ fn extensive_level_without_write_test_remains_non_mutating() {
     )));
 }
 
-/// A small file moved to another folder under `delete = false` is carried on the NAS by one
-/// CopyMove with `remove_src`: proven by the old file's server-side MD5, nothing is downloaded or
-/// uploaded, and the old name does not stay behind as a duplicate.
 #[test]
-fn a_small_cross_parent_rename_is_moved_without_downloading_or_uploading_it() {
+fn a_small_cross_parent_rename_is_uploaded_without_downloading_its_old_copy() {
     let fixture = TestDir::new("small-move");
     let source = fixture.child("source");
     fs::create_dir_all(source.join("new")).expect("create renamed source directory");
@@ -2883,10 +2880,76 @@ fn a_small_cross_parent_rename_is_moved_without_downloading_or_uploading_it() {
     ));
     assert_success(&sync);
     let synced = stdout_json(&sync);
+    assert_eq!(synced["result"]["uploaded"], 1);
+    assert_eq!(synced["result"]["server_copied"], 0);
+    // Without --delete, and with no verified-pair index to show its local copy was moved away, the
+    // old NAS file may be an archive: it is never renamed away, and the decline is counted.
+    assert_eq!(synced["result"]["moved"], 0);
+    assert_eq!(
+        synced["result"]["moves_declined"]["no-rename-evidence"], 1,
+        "{synced}"
+    );
+    assert_eq!(
+        server.file_contents("/team/copy/new/item.bin"),
+        Some(b"copy-me-on-nas".to_vec())
+    );
+    assert_eq!(
+        server.file_contents("/team/copy/old/item.bin"),
+        Some(b"copy-me-on-nas".to_vec()),
+        "additive mode retains the old remote path"
+    );
+    let operations = server
+        .requests()
+        .iter()
+        .map(|request| request.operation())
+        .collect::<Vec<_>>();
+    assert!(
+        !operations.iter().any(
+            |operation| operation == "SYNO.FileStation.Download.download"
+                || operation == "SYNO.FileStation.CopyMove.start"
+        ),
+        "a small move neither reads its old copy nor copies it: {operations:?}"
+    );
+}
+
+/// Under `--delete`, a small file moved to another folder is carried on the NAS by one CopyMove
+/// with `remove_src`: proven by the old file's server-side MD5 alone (a mirror deletes the old file
+/// anyway), nothing is downloaded or uploaded, and nothing is counted as a deletion but the emptied
+/// old folder.
+#[test]
+fn a_small_cross_parent_rename_is_moved_by_a_mirror_without_downloading_or_uploading_it() {
+    let fixture = TestDir::new("small-move");
+    let source = fixture.child("source");
+    fs::create_dir_all(source.join("new")).expect("create renamed source directory");
+    let local_file = source.join("new/item.bin");
+    fs::write(&local_file, b"copy-me-on-nas").expect("write moved source file");
+    let mtime = modified_seconds(&local_file);
+    let password = fixture.write("password", PASSWORD);
+    let server = MockFileStation::start();
+    server.add_directory("/team/copy");
+    server.add_directory("/team/copy/old");
+    server.add_file("/team/copy/old/item.bin", b"copy-me-on-nas", mtime);
+
+    let source_text = source.to_str().expect("UTF-8 source path");
+    let password_text = password.to_str().expect("UTF-8 password path");
+    let sync = run(&deferral_sync_arguments(
+        source_text,
+        "/team/copy",
+        server.base_url(),
+        password_text,
+        &["--delete"],
+    ));
+    assert_success(&sync);
+    let synced = stdout_json(&sync);
     assert_eq!(synced["result"]["moved"], 1);
     assert_eq!(synced["result"]["uploaded"], 0);
     assert_eq!(synced["result"]["server_copied"], 0);
     assert_eq!(synced["result"]["move_fallbacks"], 0);
+    assert_eq!(
+        synced["result"]["deleted"], 1,
+        "only the emptied old folder"
+    );
+    assert_eq!(synced["result"]["moved_by_tier"]["content"], 1);
     assert_eq!(synced["plan"]["actions"]["moves"][0]["steps"], "move");
     assert_eq!(synced["plan"]["actions"]["moves"][0]["proof"], "md5");
     assert_eq!(
@@ -2896,7 +2959,7 @@ fn a_small_cross_parent_rename_is_moved_without_downloading_or_uploading_it() {
     assert_eq!(
         server.file_contents("/team/copy/old/item.bin"),
         None,
-        "the old name is moved, not kept as a duplicate"
+        "the old name is moved, not kept as a duplicate and not deleted"
     );
     let requests = server.requests();
     let operations = requests
@@ -2908,7 +2971,7 @@ fn a_small_cross_parent_rename_is_moved_without_downloading_or_uploading_it() {
             |operation| operation == "SYNO.FileStation.Download.download"
                 || operation == "SYNO.FileStation.Upload.upload"
         ),
-        "a move neither reads nor sends the file: {operations:?}"
+        "a move neither reads nor sends the file, nor guards it: {operations:?}"
     );
     let moves = requests
         .iter()
@@ -2927,7 +2990,7 @@ fn a_small_cross_parent_rename_is_moved_without_downloading_or_uploading_it() {
         "/team/copy",
         server.base_url(),
         password_text,
-        &[],
+        &["--delete"],
     ));
     assert_success(&again);
     assert_eq!(stdout_json(&again)["result"]["changed"], false);
@@ -3095,14 +3158,17 @@ impl Renamed {
         std::path::Path::new(&self.source).join(relative)
     }
 
+    /// A mirror run (`--delete`): content proof alone moves a file, on every platform.
     fn sync<'a>(&'a self, destination: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
-        deferral_sync_arguments(
+        let mut arguments = deferral_sync_arguments(
             &self.source,
             destination,
             self.server.base_url(),
             &self.password,
             extra,
-        )
+        );
+        arguments.push("--delete");
+        arguments
     }
 
     fn operations(&self) -> Vec<String> {
@@ -3126,8 +3192,8 @@ const MOVE_START: &str = "SYNO.FileStation.CopyMove.start";
 const UPLOAD: &str = "SYNO.FileStation.Upload.upload";
 const DOWNLOAD: &str = "SYNO.FileStation.Download.download";
 
-/// A local rename in one folder under `delete = false` is one File Station Rename: nothing is
-/// uploaded or downloaded, the NAS holds the new name only, and the next run has nothing to do.
+/// A local rename in one folder is one File Station Rename: nothing is uploaded, downloaded or
+/// deleted, the NAS holds the new name only, and the next run has nothing to do.
 #[test]
 fn a_same_folder_rename_is_one_server_rename_and_leaves_no_duplicate() {
     let renamed = Renamed::new(
@@ -3145,6 +3211,7 @@ fn a_same_folder_rename_is_one_server_rename_and_leaves_no_duplicate() {
     assert_eq!(document["result"]["deleted"], 0);
     let action = &document["plan"]["actions"]["moves"][0];
     assert_eq!(action["steps"], "rename");
+    assert_eq!(action["tier"], "content");
     assert_eq!(action["intermediate_remote_path"], Value::Null);
     assert_eq!(action["from_relative"], "docs/old.txt");
     assert_eq!(action["to_relative"], "docs/new.txt");
@@ -3195,7 +3262,7 @@ fn a_rename_is_carried_in_metadata_mode_on_its_md5_proof() {
 }
 
 /// A move to another folder keeping the name is planned and reported as a move and made with one
-/// CopyMove with `remove_src`; the emptied old folder stays without `--delete`.
+/// CopyMove with `remove_src`; the mirror then deletes the emptied old folder, its only deletion.
 #[test]
 fn a_move_to_another_folder_is_one_copymove_and_is_planned_as_a_move() {
     let renamed = Renamed::new(
@@ -3222,12 +3289,16 @@ fn a_move_to_another_folder_is_one_copymove_and_is_planned_as_a_move() {
         "--allow-http",
         "--jobs",
         "1",
+        "--delete",
     ]);
     assert_success(&plan);
     let planned = stdout_json(&plan);
     assert_eq!(planned["plan"]["summary"]["moves"], 1);
     assert_eq!(planned["plan"]["summary"]["uploads"], 0);
-    assert_eq!(planned["plan"]["summary"]["deletions"], 0);
+    assert_eq!(
+        planned["plan"]["summary"]["deletions"], 1,
+        "the emptied old folder only"
+    );
     let action = &planned["plan"]["actions"]["moves"][0];
     assert_eq!(action["from_remote_path"], "/team/mvx/old/report.txt");
     assert_eq!(action["to_remote_path"], "/team/mvx/new/report.txt");
@@ -3247,12 +3318,13 @@ fn a_move_to_another_folder_is_one_copymove_and_is_planned_as_a_move() {
         renamed.server.file_contents("/team/mvx/old/report.txt"),
         None
     );
+    assert_eq!(document["result"]["deleted"], 1);
     assert!(
-        renamed
+        !renamed
             .server
             .directories()
             .contains(&"/team/mvx/old".to_owned()),
-        "an emptied folder is not deleted without --delete"
+        "the emptied folder goes after the move"
     );
     assert_eq!(renamed.count(MOVE_START), 1);
     assert_eq!(renamed.count(UPLOAD) + renamed.count(DOWNLOAD), 0);
@@ -3374,11 +3446,16 @@ fn a_move_source_changed_after_planning_is_uploaded_instead_and_named() {
         "--allow-http",
         "--jobs",
         "1",
+        "--delete",
     ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     let document = stdout_json(&output);
     assert_eq!(document["result"]["move_fallbacks"], 1);
+    assert_eq!(
+        document["result"]["move_sources_kept"],
+        json!([{"path": "old/item.txt", "cause": "move-fell-back-delete-next-run"}])
+    );
     assert_eq!(document["result"]["uploaded"], 1);
     assert_eq!(document["result"]["moved"], 0);
     assert_eq!(
@@ -3412,7 +3489,7 @@ fn a_mirror_keeps_the_source_of_a_move_that_fell_back_and_deletes_it_next_run() 
         b"mirror fallback bytes",
     );
     renamed.server.fail_next_copy_task();
-    let first = run(&renamed.sync("/team/mvd", &["--delete"]));
+    let first = run(&renamed.sync("/team/mvd", &[]));
     assert_success(&first);
     let document = stdout_json(&first);
     assert_eq!(document["result"]["move_fallbacks"], 1);
@@ -3433,7 +3510,7 @@ fn a_mirror_keeps_the_source_of_a_move_that_fell_back_and_deletes_it_next_run() 
         Some(b"mirror fallback bytes".to_vec())
     );
 
-    let second = run(&renamed.sync("/team/mvd", &["--delete"]));
+    let second = run(&renamed.sync("/team/mvd", &[]));
     assert_success(&second);
     let document = stdout_json(&second);
     assert_eq!(document["result"]["deleted"], 2);
@@ -3497,7 +3574,8 @@ fn a_rename_refused_after_its_copymove_is_finished_by_the_next_run() {
 }
 
 /// A move candidate whose MD5 File Station cannot produce proves nothing: the new file is uploaded,
-/// named `md5-unavailable` with that candidate, and the candidate is neither withheld nor touched.
+/// named `md5-unavailable` with that candidate. The candidate is not withheld: no move source, it is
+/// deleted by the mirror under its usual guard.
 #[test]
 fn a_move_candidate_whose_md5_fails_is_named_and_the_file_uploaded() {
     let renamed = Renamed::new(
@@ -3510,7 +3588,9 @@ fn a_move_candidate_whose_md5_fails_is_named_and_the_file_uploaded() {
     renamed
         .server
         .fail_next_api_operation("SYNO.FileStation.MD5.start", 599);
-    let sync = run(&renamed.sync("/team/mvf", &[]));
+    // Metadata comparison downloads no deletion guard that would read the candidate's full
+    // fingerprint (and so prove it after all): the failed MD5 is the only evidence there is.
+    let sync = run(&renamed.sync("/team/mvf", &["--compare", "metadata"]));
     assert_success(&sync);
     let document = stdout_json(&sync);
     assert_eq!(
@@ -3521,10 +3601,8 @@ fn a_move_candidate_whose_md5_fails_is_named_and_the_file_uploaded() {
     assert_eq!(document["result"]["uploaded"], 1);
     assert_eq!(document["result"]["moved"], 0);
     assert_eq!(document["result"]["deferred"], json!([]));
-    assert_eq!(
-        renamed.server.file_contents("/team/mvf/old/a.txt"),
-        Some(b"proof unavailable".to_vec())
-    );
+    assert_eq!(document["result"]["deleted"], 2);
+    assert_eq!(renamed.server.file_contents("/team/mvf/old/a.txt"), None);
 }
 
 /// Under `--delete`, a candidate whose MD5 proves it is not the renamed file is no move source:
@@ -3540,7 +3618,7 @@ fn a_candidate_that_does_not_prove_equal_is_still_deleted_under_its_guard() {
         b"old content!",
     );
     fs::write(renamed.source_child("new/a.txt"), b"NEW content!").expect("rewrite the new file");
-    let sync = run(&renamed.sync("/team/mvg", &["--delete"]));
+    let sync = run(&renamed.sync("/team/mvg", &[]));
     assert_success(&sync);
     let document = stdout_json(&sync);
     assert_eq!(document["result"]["moved"], 0);
@@ -3556,6 +3634,172 @@ fn a_candidate_that_does_not_prove_equal_is_still_deleted_under_its_guard() {
     assert_eq!(
         renamed.server.file_contents("/team/mvg/new/a.txt"),
         Some(b"NEW content!".to_vec())
+    );
+}
+
+/// A source and an empty NAS destination synced with a verified-pair index and without
+/// `--delete`: the setting where only the index's record of a vanished local twin makes a
+/// remote-only file the source of a move.
+#[cfg(unix)]
+struct Indexed {
+    fixture: TestDir,
+    server: MockFileStation,
+    source: String,
+    password: String,
+    index: String,
+}
+
+#[cfg(unix)]
+impl Indexed {
+    fn new(label: &str, destination: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = TestDir::new(label);
+        fs::create_dir_all(fixture.child("source")).expect("create source");
+        let index = fixture.child("index");
+        fs::create_dir(&index).expect("create index directory");
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o700)).expect("private index");
+        let password = fixture.write("password", PASSWORD);
+        let server = MockFileStation::start();
+        server.add_directory(destination);
+        Self {
+            source: fixture
+                .child("source")
+                .to_str()
+                .expect("UTF-8 source")
+                .to_owned(),
+            password: password.to_str().expect("UTF-8 password").to_owned(),
+            index: index.to_str().expect("UTF-8 index").to_owned(),
+            fixture,
+            server,
+        }
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.fixture.child("source").join(relative)
+    }
+
+    fn write(&self, relative: &str, contents: &[u8]) {
+        self.fixture.write(&format!("source/{relative}"), contents);
+    }
+
+    /// A file's modification time an hour back, so a copy made now is plainly fresh.
+    fn age(&self, relative: &str) {
+        let file = fs::File::options()
+            .write(true)
+            .open(self.path(relative))
+            .expect("open to age");
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .expect("age the file");
+    }
+
+    fn sync(&self, destination: &str) -> Value {
+        let output = run(&deferral_sync_arguments(
+            &self.source,
+            destination,
+            self.server.base_url(),
+            &self.password,
+            &["--pair-index", &self.index],
+        ));
+        assert!(
+            matches!(output.status.code(), Some(0)),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        stdout_json(&output)
+    }
+}
+
+/// Without `--delete`, a file renamed in the source (`rename(2)`: the same inode) whose old name
+/// the verified-pair index recorded is moved on the NAS, tied by identity, and the old name does
+/// not stay behind as a duplicate.
+#[cfg(unix)]
+#[test]
+fn under_no_delete_a_file_renamed_in_the_source_is_moved_by_its_identity() {
+    let indexed = Indexed::new("move-identity", "/team/mvi");
+    indexed.write("notes/a.txt", b"the notes, renamed");
+    let first = indexed.sync("/team/mvi");
+    assert_eq!(first["result"]["uploaded"], 1);
+    fs::rename(indexed.path("notes/a.txt"), indexed.path("notes/b.txt")).expect("rename");
+
+    let second = indexed.sync("/team/mvi");
+    assert_eq!(second["result"]["moved"], 1, "{second}");
+    assert_eq!(second["result"]["uploaded"], 0);
+    assert_eq!(second["result"]["moved_by_tier"]["rename-identity"], 1);
+    assert_eq!(
+        second["plan"]["actions"]["moves"][0]["tier"],
+        "rename-identity"
+    );
+    assert_eq!(indexed.server.file_contents("/team/mvi/notes/a.txt"), None);
+    assert_eq!(
+        indexed.server.file_contents("/team/mvi/notes/b.txt"),
+        Some(b"the notes, renamed".to_vec())
+    );
+}
+
+/// Without `--delete`, a file moved by a copy and a delete that kept its time (another inode) is
+/// moved on the NAS too, tied as a copy-then-delete.
+#[cfg(unix)]
+#[test]
+fn under_no_delete_a_copy_then_delete_that_kept_its_time_is_moved() {
+    let indexed = Indexed::new("move-copy-delete", "/team/mvc");
+    indexed.write("a/c.txt", b"copied across volumes");
+    indexed.age("a/c.txt");
+    indexed.sync("/team/mvc");
+    let modified = fs::metadata(indexed.path("a/c.txt"))
+        .and_then(|metadata| metadata.modified())
+        .expect("original time");
+    fs::create_dir_all(indexed.path("b")).expect("create b");
+    fs::copy(indexed.path("a/c.txt"), indexed.path("b/c.txt")).expect("copy");
+    fs::File::options()
+        .write(true)
+        .open(indexed.path("b/c.txt"))
+        .and_then(|file| file.set_modified(modified))
+        .expect("keep the time, as a copy tool does");
+    fs::remove_file(indexed.path("a/c.txt")).expect("delete the original");
+
+    let second = indexed.sync("/team/mvc");
+    assert_eq!(second["result"]["moved"], 1, "{second}");
+    assert_eq!(second["result"]["moved_by_tier"]["copy-then-delete"], 1);
+    assert_eq!(indexed.server.file_contents("/team/mvc/a/c.txt"), None);
+}
+
+/// Without `--delete`, a NAS file whose local copy was deleted in an earlier run is an archive:
+/// a new file with the same content is uploaded and the archive kept. A fresh copy of a file whose
+/// local copy went away this run (another inode, a fresh time) is not a move either.
+#[cfg(unix)]
+#[test]
+fn under_no_delete_an_archive_or_a_fresh_copy_is_never_renamed_away() {
+    let indexed = Indexed::new("move-archive", "/team/mva");
+    indexed.write("old-ideas.txt", b"the same template");
+    indexed.write("template.txt", b"another, longer template");
+    indexed.age("template.txt");
+    indexed.sync("/team/mva");
+    fs::remove_file(indexed.path("old-ideas.txt")).expect("delete locally");
+    // The archive stays on the NAS; this run forgets the local copy's record.
+    indexed.sync("/team/mva");
+    indexed.write("todo.txt", b"the same template");
+    fs::copy(indexed.path("template.txt"), indexed.path("fresh.txt")).expect("copy, fresh time");
+    fs::remove_file(indexed.path("template.txt")).expect("delete the template");
+
+    let third = indexed.sync("/team/mva");
+    assert_eq!(third["result"]["moved"], 0, "{third}");
+    assert_eq!(third["result"]["uploaded"], 2);
+    assert_eq!(
+        third["result"]["moves_declined"]["archived-remote-only"], 1,
+        "{third}"
+    );
+    assert_eq!(
+        third["result"]["moves_declined"]["fresh-copy"], 1,
+        "{third}"
+    );
+    assert_eq!(
+        indexed.server.file_contents("/team/mva/old-ideas.txt"),
+        Some(b"the same template".to_vec())
+    );
+    assert_eq!(
+        indexed.server.file_contents("/team/mva/template.txt"),
+        Some(b"another, longer template".to_vec())
     );
 }
 
@@ -5364,8 +5608,8 @@ fn a_session_that_expires_mid_run_is_renewed_and_the_run_completes() {
     assert!(!String::from_utf8_lossy(&output).contains("correct horse battery staple"));
 }
 
-/// A move DSM stamps with the time of the move is reported as a warning, never fails the run, and
-/// content comparison then finds the file unchanged.
+/// A server copy DSM stamps with the time of the copy is verified by its bytes and reported as a
+/// warning; it no longer fails the run.
 #[test]
 fn a_server_copy_stamped_with_the_copy_time_is_a_warning_not_a_failure() {
     let fixture = TestDir::new("copy-mtime");
@@ -5396,26 +5640,16 @@ fn a_server_copy_stamped_with_the_copy_time_is_a_warning_not_a_failure() {
     ));
     assert_success(&sync);
     let document = stdout_json(&sync);
-    assert_eq!(document["result"]["moved"], 1);
+    assert_eq!(document["result"]["server_copied"], 1);
     assert_eq!(document["result"]["mtime_not_kept"], 1);
     assert_eq!(
         server.file_contents("/team/copy/new/item.bin"),
         Some(copy_payload(b"copy-me-on-nas"))
     );
-    let again = run(&deferral_sync_arguments(
-        source_text,
-        "/team/copy",
-        server.base_url(),
-        password_text,
-        &[],
-    ));
-    assert_success(&again);
-    assert_eq!(stdout_json(&again)["result"]["changed"], false);
 }
 
-/// S2-B11 / G-4: a move task DSM finishes with an error, having moved nothing, is not reported as
-/// content corruption; the file is uploaded instead in the same run, named, and the next run has
-/// nothing left to do.
+/// S2-B11 / G-4: a copy task DSM finishes with an error is not reported as content corruption;
+/// the file is uploaded instead in the same run, and the next run has nothing left to do.
 #[test]
 fn a_server_copy_that_finishes_with_an_error_is_uploaded_in_the_same_run() {
     let fixture = TestDir::new("copy-error");
@@ -5447,18 +5681,10 @@ fn a_server_copy_that_finishes_with_an_error_is_uploaded_in_the_same_run() {
     let first = run(&arguments);
     assert_success(&first);
     let document = stdout_json(&first);
-    assert_eq!(document["result"]["move_fallbacks"], 1);
-    assert_eq!(document["result"]["moved"], 0);
-    assert_eq!(document["result"]["uploaded"], 1);
-    assert_eq!(document["result"]["move_sources_kept"], json!([]));
+    assert_eq!(document["result"]["recovered"]["server_copy_fallbacks"], 1);
     assert_eq!(
         server.file_contents("/team/copy/new/item.bin"),
         Some(copy_payload(b"copy-me-on-nas"))
-    );
-    assert_eq!(
-        server.file_contents("/team/copy/old/item.bin"),
-        Some(copy_payload(b"copy-me-on-nas")),
-        "without --delete the source of a move that did not happen stays"
     );
 
     let second = run(&arguments);

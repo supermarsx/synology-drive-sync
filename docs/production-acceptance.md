@@ -30,7 +30,7 @@ Use a quiescent, exclusively owned local directory containing:
 - a binary file large enough to exercise the real proxy upload path;
 - a nested file and an empty directory;
 - a file that will be changed between two syncs.
-- `move-from/server-copy.bin`, whose bytes are unique in the corpus, for the cross-parent move exercise. Any size above zero is carried; an empty file has one possible content and is simply uploaded.
+- `move-from/server-copy.bin`, whose bytes are unique in the corpus and which is at least 8 MiB, for the cross-parent server-copy exercise. A smaller moved file is uploaded instead, because the copy's source read and task cost more than sending it.
 
 Record content hashes outside the source tree. On Unix:
 
@@ -138,7 +138,7 @@ synology-drive-sync plan ./acceptance-source \
 
 Confirm every path is under the disposable destination and that `deletions` is zero. Then run the same invocation as `sync` without `--delete`. A second unchanged `plan --exit-code` must exit `0`. Change the designated local file, plan again, sync it, and verify the resulting plan is empty.
 
-Next prove that a rename is carried on the NAS rather than duplicated, from that clean baseline. Move the unique file to a different parent while preserving its basename:
+Next prove the non-destructive server-copy optimization from that clean baseline. Move the unique file to a different parent while preserving its basename:
 
 ```bash
 mkdir -p ./acceptance-source/move-to
@@ -150,11 +150,10 @@ synology-drive-sync plan ./acceptance-source \
   --username acceptance-bot \
   --output json > ./acceptance-copy-plan.json
 jq -e '
-  .plan.summary.moves == 1 and
+  .plan.summary.server_copies == 1 and
   .plan.summary.uploads == 0 and
   .plan.summary.upload_bytes == 0 and
-  .plan.summary.deletions == 0 and
-  (.plan.actions.moves | length) == 1
+  (.plan.actions.copies | length) == 1
 ' ./acceptance-copy-plan.json
 ```
 
@@ -163,13 +162,13 @@ PowerShell can assert the same contract with:
 ```powershell
 $copyPlan = Get-Content '.\acceptance-copy-plan.json' -Raw | ConvertFrom-Json
 $summary = $copyPlan.plan.summary
-if ($summary.moves -ne 1 -or $summary.uploads -ne 0 -or $summary.deletions -ne 0 -or
-    $summary.upload_bytes -ne 0 -or $copyPlan.plan.actions.moves.Count -ne 1) {
-    throw 'Expected exactly one server-side move with no upload bytes'
+if ($summary.server_copies -ne 1 -or $summary.uploads -ne 0 -or
+    $summary.upload_bytes -ne 0 -or $copyPlan.plan.actions.copies.Count -ne 1) {
+    throw 'Expected exactly one server copy with no upload bytes'
 }
 ```
 
-Inspect the move action's source, destination and `steps` (`move`), then execute it with JSON output:
+Inspect the copy action's source and destination, then execute it with JSON output:
 
 ```bash
 synology-drive-sync sync ./acceptance-source \
@@ -178,16 +177,17 @@ synology-drive-sync sync ./acceptance-source \
   --username acceptance-bot \
   --output json > ./acceptance-copy-sync.json
 jq -e '
-  .result.moved == 1 and
+  .result.server_copied == 1 and
   .result.uploaded == 0 and
-  .result.upload_bytes == 0 and
-  .result.deleted == 0
+  .result.upload_bytes == 0
 ' ./acceptance-copy-sync.json
 ```
 
-Require exactly one completed move, zero uploads, zero uploaded bytes and zero deletions. The run is additive, yet the original remote path is gone: the file was moved on the NAS, not copied, and a move is never counted as a deletion. Verify the moved file has the expected bytes and that `move-from/server-copy.bin` no longer exists on the NAS. Require another empty plan and regenerate the SHA-256 manifest from section 2 so it describes the final local paths.
+Require exactly one completed server copy, zero uploads, and zero uploaded bytes. Because this is additive, the original remote file remains; verify both copies have the expected bytes, then remove only the stale original through File Station before the later deletion-isolation exercise. Require another empty plan and regenerate the SHA-256 manifest from section 2 so it describes the final local paths.
 
-A move is planned when File Station's server-side MD5 of a remote-only NAS file of the same size equals the MD5 of the new file's live local fingerprint; nothing is downloaded. A rename in the same folder is one File Station `Rename`, a move to another folder one `CopyMove` with `remove_src`, and a move to another folder under a new name the `CopyMove` and then the `Rename`. Repeat the exercise with a same-folder rename and expect `steps` `rename`. A move that cannot be made is uploaded instead and named in `plan.move_fallbacks` or the result's `move_fallbacks`, with its cause; that fallback does not satisfy this acceptance assertion.
+This optimization requires a unique byte-identical remote candidate, different source and destination parents, the same final basename, and File Station server-copy support. A basename-changing rename or a same-parent move intentionally falls back to a verified upload; that fallback does not satisfy this server-copy acceptance assertion.
+
+This additive run has no verified-pair index, so nothing shows that the old NAS file's local copy was moved away rather than deleted long ago: the run keeps the old file, as it keeps every remote-only file it cannot tell from an archive, and the plan counts the new file under `moves_declined` (`no-rename-evidence`). With `--pair-index DIRECTORY` on a Unix source (the DSM package's default daemon engine keeps one), sync once more so the index records the moved file, then move it again: the plan holds one `moves` action with `tier` `rename-identity`, the sync reports `moved: 1` with no upload and no deletion, and the old path is gone from the NAS. A mirror (`--delete`) moves it on content proof alone (`tier` `content`).
 
 ## 6. Verify bytes and Drive indexing externally
 
@@ -660,7 +660,8 @@ Production approval should retain evidence for all of the following:
 - local source, routing-only, authenticated target, and disposable write-probe results;
 - password and, when applicable, TOTP under the scheduler identity;
 - reviewed additive plans and externally verified file hashes;
-- one cross-parent rename planned and carried as exactly one server-side move, with zero upload bytes, zero deletions and the old path gone;
+- one unique cross-parent, same-basename move planned as exactly one server copy with zero upload bytes;
+- with the verified-pair index on a Unix source, one renamed file carried as one server-side move (`tier` `rename-identity`) with zero upload bytes, zero deletions and the old path gone;
 - Synology Drive indexing visibility;
 - successful bounded retry and failed-job alert delivery;
 - deletion containment with the sibling canary preserved;

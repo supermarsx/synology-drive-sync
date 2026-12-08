@@ -1825,6 +1825,9 @@ struct SyncCompletion {
     /// Move sources the plan kept for the next mirror run, named in the result's
     /// `move_sources_kept` with those the execution kept.
     planned_move_sources_kept: Vec<String>,
+    /// Why the plan uploaded new files rather than moved them, one cause per file, counted in the
+    /// result's `moves_declined`.
+    planned_moves_declined: Vec<plan::MoveDeclineCause>,
 }
 
 /// How a run's reconciliation proved content: which mode, and what carried evidence did.
@@ -1852,6 +1855,11 @@ impl SyncCompletion {
             .move_sources_kept
             .iter()
             .map(|source| source.relative.clone())
+            .collect();
+        self.planned_moves_declined = plan
+            .moves_declined
+            .iter()
+            .map(|decline| decline.cause)
             .collect();
         self
     }
@@ -3168,7 +3176,20 @@ fn prepare_and_run_sync_reporting(
         })?;
 
         cancellation.phase("compare");
-        let run_options = run_plan_options(settings, server_copy, client.supports_rename(), &scope);
+        let mut run_options =
+            run_plan_options(settings, server_copy, client.supports_rename(), &scope);
+        // Under `delete = false` only the index's record of a remote-only file's vanished local
+        // twin makes it a move source; without the index, nothing is moved there.
+        if let Some(session) = index_session.as_mut() {
+            run_options.rename_evidence = session.rename_evidence(&plan::rename_evidence_wanted(
+                &local,
+                &remote,
+                &rules,
+                run_options.delete,
+                run_options.compare,
+                &run_options.scope,
+            ));
+        }
         // A file that cannot be hashed, or whose remote digest File Station cannot produce, is left
         // out of both inventories and named, rather than failing the run. See
         // `sync::populate_plan_digests`.
@@ -3184,6 +3205,7 @@ fn prepare_and_run_sync_reporting(
                 delete: run_options.delete,
                 incomplete: &incomplete_directories,
                 scope: &run_options.scope,
+                rename_evidence: &run_options.rename_evidence,
             },
             index_session
                 .as_mut()
@@ -3244,6 +3266,7 @@ fn prepare_and_run_sync_reporting(
         // Every path left out is in the plan itself, so a `plan` that only reports what it would do
         // still names what it would not, and why.
         sync::record_deferrals_in_plan(&mut plan, &deferred);
+        note_moves_declined(&settings.output, &plan);
         let plan = plan;
         cancellation.check()?;
         log_event(
@@ -4122,6 +4145,8 @@ fn run_plan_options(
         server_copy,
         server_rename,
         scope: scope.clone(),
+        // Read from the verified-pair index after the listing, before the digest pass.
+        rename_evidence: plan::RenameEvidence::default(),
     }
 }
 
@@ -4291,6 +4316,45 @@ fn warn_deferred(output: &config::ResolvedOutput, deferred: &[DeferredPath]) {
     }
 }
 
+/// One info line per run naming, by cause, the new files uploaded rather than moved because nothing
+/// tied a remote-only file to them, and each one under `-v`. Not a warning: under `delete = false` a
+/// file that was already remote-only is never renamed away, which is the intent.
+fn note_moves_declined(output: &config::ResolvedOutput, plan: &SyncPlan) {
+    if output.quiet || plan.moves_declined.is_empty() {
+        return;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for decline in &plan.moves_declined {
+        *counts.entry(decline.cause.as_str()).or_insert(0_usize) += 1;
+    }
+    let causes = counts
+        .iter()
+        .map(|(cause, count)| format!("{count} {cause}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "info: moves-declined: {} new file(s) are uploaded rather than moved from a NAS file ({causes}); \
+         a NAS file is moved only when the verified-pair index shows its local copy was renamed or \
+         moved away, or when the run deletes remote-only files",
+        plan.moves_declined.len()
+    );
+    if output.verbosity > 0 {
+        for decline in &plan.moves_declined {
+            eprintln!(
+                "  {}: uploaded, {} ({}{})",
+                decline.relative,
+                decline.cause.describe(),
+                decline.cause.as_str(),
+                decline
+                    .from_relative
+                    .as_deref()
+                    .map(|from| format!("; {from}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+}
+
 /// A seed for this run's canary draw: different runs check different pairs.
 fn canary_seed(started_at: std::time::SystemTime) -> u64 {
     started_at
@@ -4447,6 +4511,7 @@ fn build_reconciliation_plan(
             delete: run_options.delete,
             incomplete: &scanned.incomplete_directories,
             scope: &run_options.scope,
+            rename_evidence: &run_options.rename_evidence,
         },
         Some(&mut source),
         cancellation,
@@ -9287,11 +9352,12 @@ fn write_plan_human_to<W: Write>(
     for action in &plan.moves {
         writeln!(
             writer,
-            "  MOVE   {} -> {} ({}, {}; verified upload fallback before bytes move)",
+            "  MOVE   {} -> {} ({}, {}, {}; verified upload fallback before bytes move)",
             action.from_remote_path,
             action.to_remote_path,
             format_bytes(action.expected_size),
-            action.steps.as_str()
+            action.steps.as_str(),
+            action.tier.as_str()
         )
         .map_err(output_error)?;
     }
@@ -9411,6 +9477,7 @@ fn move_action_value(action: &plan::MoveAction) -> Value {
         "content_md5": action.content_md5.to_string(),
         "steps": action.steps.as_str(),
         "intermediate_remote_path": action.steps.intermediate(),
+        "tier": action.tier.as_str(),
         "proof": match action.proof {
             synology_drive_sync::integrity::ContentMatch::Strong => "strong",
             _ => "md5",
@@ -9418,6 +9485,28 @@ fn move_action_value(action: &plan::MoveAction) -> Value {
         "source_snapshot_guard": remote_snapshot_value(&action.source_snapshot),
         "verified_upload_fallback": "only-before-bytes-move",
     })
+}
+
+/// New files uploaded rather than moved, counted by every cause, zeros included.
+fn moves_declined_value(declines: impl IntoIterator<Item = plan::MoveDeclineCause>) -> Value {
+    let mut counts = plan::MoveDeclineCause::ALL
+        .iter()
+        .map(|cause| (cause.as_str(), 0_usize))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for cause in declines {
+        *counts.entry(cause.as_str()).or_default() += 1;
+    }
+    json!(counts)
+}
+
+/// Moves made, by what tied each new file to its NAS file, zeros included.
+fn moved_by_tier_value(moved: &std::collections::BTreeMap<plan::MoveTier, usize>) -> Value {
+    json!(
+        plan::MoveTier::ALL
+            .iter()
+            .map(|tier| (tier.as_str(), moved.get(tier).copied().unwrap_or(0)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    )
 }
 
 fn plan_value(plan: &SyncPlan) -> Value {
@@ -9506,6 +9595,10 @@ fn plan_value_core(plan: &SyncPlan) -> Value {
             "from_relative": fallback.from_relative,
             "cause": fallback.cause.as_str(),
         })).collect::<Vec<_>>(),
+        // New files uploaded rather than moved because nothing tied a remote-only file to them.
+        "moves_declined": moves_declined_value(
+            plan.moves_declined.iter().map(|decline| decline.cause)
+        ),
         // Sources of moves this mirror plan does not make, kept for its next run.
         "move_sources_kept": plan.move_sources_kept.iter().map(|source| json!({
             "relative": source.relative,
@@ -9995,6 +10088,10 @@ fn execution_value(completion: &SyncCompletion, elapsed: Duration) -> Value {
         "renamed": report.renamed,
         // Local renames and moves carried on the NAS (Rename or CopyMove) instead of uploaded.
         "moved": report.moved,
+        // The same moves by what tied each new file to its NAS file.
+        "moved_by_tier": moved_by_tier_value(&report.moved_by_tier),
+        // New files uploaded rather than moved because nothing tied a remote-only file to them.
+        "moves_declined": moves_declined_value(completion.planned_moves_declined.iter().copied()),
         // Renamed or moved files uploaded instead of carried, planned or at execution; each is an
         // `entry.move_fallback` with its path and cause. Counted in `uploaded` when uploaded.
         "move_fallbacks": completion.move_fallbacks(),
@@ -11502,6 +11599,7 @@ mod tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 2,
             protected_entries: 1,
             upload_bytes: 0,
@@ -11796,6 +11894,7 @@ mod tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 3,
             protected_entries: 2,
             upload_bytes: 11,
@@ -12587,6 +12686,7 @@ mod tests {
         );
         assert_eq!(planned["plan"]["move_fallbacks"], json!([]));
         assert_eq!(planned["plan"]["move_sources_kept"], json!([]));
+        assert_eq!(planned["plan"]["moves_declined"]["no-rename-evidence"], 0);
         assert!(planned.get("result").is_none());
 
         let completion = SyncCompletion::default();
@@ -12613,6 +12713,8 @@ mod tests {
                 "move_fallbacks",
                 "move_sources_kept",
                 "moved",
+                "moved_by_tier",
+                "moves_declined",
                 "mtime_not_kept",
                 "outcome",
                 "pair_index",
@@ -13463,6 +13565,7 @@ mod tests {
             expected_size: 9,
             content_md5: digest,
             proof: synology_drive_sync::integrity::ContentMatch::Md5Only,
+            tier: plan::MoveTier::RenameIdentity,
             source_snapshot: RemoteSnapshot {
                 kind: local::EntryKind::File,
                 size: 9,
@@ -13534,7 +13637,7 @@ mod tests {
         );
         assert!(
             planned.contains(
-                "MOVE   /share/root/a/x.bin -> /share/root/b/y.bin (9 B, move-then-rename"
+                "MOVE   /share/root/a/x.bin -> /share/root/b/y.bin (9 B, move-then-rename, rename-identity"
             ),
             "{planned}"
         );
@@ -13794,6 +13897,7 @@ mod tests {
                 moved: 0,
                 move_fallbacks: Vec::new(),
                 move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -13809,6 +13913,7 @@ mod tests {
             deposit: None,
             planned_move_fallbacks: 0,
             planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         });
         outcome.elapsed = Some(Duration::from_millis(17));
         outcome.error = Some("retained diagnostic".to_owned());
@@ -14369,6 +14474,7 @@ mod tests {
                 moved: 0,
                 move_fallbacks: Vec::new(),
                 move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -14384,6 +14490,7 @@ mod tests {
             deposit: None,
             planned_move_fallbacks: 0,
             planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         };
         let mut human_output = resolved_output(cli::OutputFormat::Human);
         human_output.verbosity = 1;
@@ -14421,6 +14528,7 @@ mod tests {
                 deposit: None,
                 planned_move_fallbacks: 0,
                 planned_move_sources_kept: Vec::new(),
+                planned_moves_declined: Vec::new(),
             }),
             Duration::from_millis(17),
             &human_output,
@@ -14536,6 +14644,7 @@ mod tests {
                 moved: 0,
                 move_fallbacks: Vec::new(),
                 move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -14551,6 +14660,7 @@ mod tests {
             deposit: None,
             planned_move_fallbacks: 0,
             planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         });
         completed.elapsed = Some(Duration::from_millis(19));
         completed.error = Some("retained warning".to_owned());
@@ -16398,6 +16508,7 @@ mod status_command_tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1_024,
@@ -16506,6 +16617,7 @@ mod resync_output_tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1_024,
@@ -16617,6 +16729,7 @@ mod resync_output_tests {
                 moved: 0,
                 move_fallbacks: Vec::new(),
                 move_sources_kept: Vec::new(),
+                moved_by_tier: Default::default(),
             },
             changed_during_run: 0,
             failed: false,
@@ -16632,6 +16745,7 @@ mod resync_output_tests {
             deposit: None,
             planned_move_fallbacks: 0,
             planned_move_sources_kept: Vec::new(),
+            planned_moves_declined: Vec::new(),
         };
         let text = human(render(
             cli::OutputFormat::Human,

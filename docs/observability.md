@@ -333,7 +333,7 @@ For example, a single-profile `plan --output json` returns the full plan in one
 `sdsync.plan.v1` object:
 
 ```json
-{"schema":"sdsync.plan.v1","plan":{"summary":{"uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":0,"server_copies":0,"moves":1,"move_fallbacks":0,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true},"link_guard_unchecked":0,"move_fallbacks":[],"move_sources_kept":[],"actions":{"pre_deletes":[],"creates":[{"relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}],"moves":[{"from_relative":"draft/notes.txt","from_remote_path":"/team/export/draft/notes.txt","to_relative":"releases/notes.txt","to_remote_path":"/team/export/releases/notes.txt","expected_size":2048,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","steps":"move","intermediate_remote_path":null,"proof":"md5","source_snapshot_guard":{"entry_kind":"file","size":2048,"mtime_seconds":1785769200,"content_md5":null,"require_mtime":true},"verified_upload_fallback":"only-before-bytes-move"}],"copies":[],"uploads":[{"relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}],"post_deletes":[],"renames":[]}}}
+{"schema":"sdsync.plan.v1","plan":{"summary":{"uploads":1,"upload_bytes":5242880,"server_copy_fallback_bytes":0,"server_copies":0,"moves":1,"move_fallbacks":0,"directories":1,"deletions":0,"renames":0,"unchanged_files":41,"protected_entries":0,"changes":true},"link_guard_unchecked":0,"move_fallbacks":[],"moves_declined":{"local-twin-present":0,"archived-remote-only":0,"fresh-copy":0,"remote-changed-since-verified":0,"no-rename-evidence":0},"move_sources_kept":[],"actions":{"pre_deletes":[],"creates":[{"relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}],"moves":[{"from_relative":"draft/notes.txt","from_remote_path":"/team/export/draft/notes.txt","to_relative":"releases/notes.txt","to_remote_path":"/team/export/releases/notes.txt","expected_size":2048,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","steps":"move","intermediate_remote_path":null,"proof":"md5","tier":"rename-identity","source_snapshot_guard":{"entry_kind":"file","size":2048,"mtime_seconds":1785769200,"content_md5":null,"require_mtime":true},"verified_upload_fallback":"only-before-bytes-move"}],"copies":[],"uploads":[{"relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}],"post_deletes":[],"renames":[]}}}
 ```
 
 ### Change reasons
@@ -372,9 +372,22 @@ action instead of an upload: `from_relative`/`from_remote_path` is the NAS file,
 folder, one File Station `Rename`), `move` (another folder, the same name, one `CopyMove` with
 `remove_src`) or `move-then-rename` (another folder and a new name: the `CopyMove` to
 `intermediate_remote_path`, the old name in the new folder, then the `Rename`). `proof` is `md5` (File
-Station's server-side MD5), or `strong` when the NAS file's full fingerprint happened to be known. A move
-is never a deletion and never counted as one. `source_snapshot_guard` is what the NAS file must still be
-when the move runs.
+Station's server-side MD5), or `strong` when the NAS file's full fingerprint happened to be known. `tier`
+is what tied the new file to the NAS file beyond the proof: `rename-identity` (the verified-pair index
+recorded the NAS file's local copy at its old name, which is gone, and the new file is that very file:
+the same device, inode, size and modification time), `copy-then-delete` (the same record, and the new
+file is another inode with its size and time to the second) or `content` (content alone, only on a run
+that deletes). Without `--delete` only the first two move a file, so a file that was already
+remote-only is never renamed away. A move is never a deletion and never counted as one.
+`source_snapshot_guard` is what the NAS file must still be when the move runs.
+
+`moves_declined` counts, by cause, the new files uploaded rather than moved because nothing tied a NAS
+file to them: `local-twin-present` (a file the source still holds has the content: a deliberate
+duplicate), `archived-remote-only` (the remote-only files of its size were already remote-only),
+`fresh-copy` (one lost its local copy this run, but the new file is another inode with another time),
+`remote-changed-since-verified` and `no-rename-evidence` (no index: Windows, `metadata` and `size-only`,
+or no `--pair-index`). Every cause is present, zero or not. They are counted, not named per path: one
+`info: moves-declined` line per run on standard error, and `-v` names each file.
 
 The plan's `move_fallbacks` lists the new files that had a candidate and are uploaded instead, with the
 best-ranked candidate (`from_relative`, or `null`) and the `cause`: `content-differs`,
@@ -385,7 +398,8 @@ fallback a `MOVE-FALLBACK` line and a kept source a `KEPT-SOURCE` line; the last
 
 `sync --output json` uses `sdsync.sync.v1`, retains the complete `plan`, and adds `result`. A changed
 sync result contains `changed`, `uploaded`, `server_copied`, `upload_bytes`,
-`directories_created`, `deleted`, `renamed`, `moved`, `move_fallbacks`, `move_sources_kept`,
+`directories_created`, `deleted`, `renamed`, `moved`, `moved_by_tier`, `moves_declined`,
+`move_fallbacks`, `move_sources_kept`,
 `deletes_skipped`, `kept_deletes_uploaded`, `changed_during_run`,
 `failed`, `outcome`, `deferred`, `mtime_not_kept`, `skipped`, `incomplete_listings`,
 `incomplete_listing_folders`, `recovered`, `request_floor`, and `elapsed_ms`; an already-synchronized run uses
@@ -394,7 +408,9 @@ defines the verdict fields. In human output a case-only rename is a `RENAME <fro
 plan, and a sync that made any closes with `N case-only rename(s) were made on the NAS with File Station
 Rename.`
 
-`moved` counts the renames and moves carried on the NAS. `move_fallbacks` counts the renamed or moved
+`moved` counts the renames and moves carried on the NAS, and `moved_by_tier` splits them by tier
+(`rename-identity`, `copy-then-delete`, `content`); `moves_declined` is the plan's count by cause.
+`move_fallbacks` counts the renamed or moved
 files uploaded instead, at planning and at execution (`old-name-back`, `source-changed`, `move-failed`
 or `comma-ambiguous`), each also an `entry.move_fallback` record with its path and cause; those uploaded
 are in `uploaded` too. `move_sources_kept` names, as `{path, cause}`, each NAS file a mirror run kept
@@ -615,7 +631,7 @@ ordered as follows:
 {"schema":"sdsync.plan-action.v1","action":"create-directory","relative":"releases","remote_path":"/team/export/releases","reason":"missing-remote"}
 {"schema":"sdsync.plan-action.v1","action":"copy-remote-content","from_relative":"old/report.bin","from_remote_path":"/team/export/old/report.bin","to_relative":"new/report.bin","to_remote_path":"/team/export/new/report.bin","expected_size":4096,"expected_mtime_seconds":1785769200,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","source_snapshot_guard":{"entry_kind":"file","size":4096,"mtime_seconds":1785769200,"content_md5":"d41d8cd98f00b204e9800998ecf8427e","require_mtime":true},"verified_upload_fallback":"only-before-copy-task-start"}
 {"schema":"sdsync.plan-action.v1","action":"upload","relative":"release.bin","remote_path":"/team/export/release.bin","bytes":5242880,"mtime_ms":1785769200000,"reason":"content-differs"}
-{"schema":"sdsync.output.v1","kind":"completion","result":{"changed":true,"uploaded":1,"server_copied":1,"upload_bytes":5242880,"directories_created":1,"deleted":0,"renamed":0,"moved":0,"move_fallbacks":0,"move_sources_kept":[],"deletes_skipped":0,"kept_deletes_uploaded":0,"changed_during_run":0,"failed":false,"outcome":"complete","deferred":[],"link_guard_unchecked":0,"mtime_not_kept":0,"skipped":0,"incomplete_listings":0,"incomplete_listing_folders":[],"recovered":{"retries":0,"reauthentications":0,"reauthentication_failures":0,"keepalive_failures":0,"server_tasks_not_stopped":0,"server_copy_fallbacks":0},"request_floor":{"session_touches_skipped":2,"getinfo_batches":1,"getinfo_requests_saved":3,"getinfo_batch_fallbacks":0,"ancestor_cache_hits":1,"list_waves_parallel":1,"list_folders_parallel":4,"md5_lanes":4,"md5_lanes_widened":0,"md5_lanes_narrowed":0,"dns_lookups":1,"dns_reused":2,"dns_pins_dropped":0},"elapsed_ms":8421}}
+{"schema":"sdsync.output.v1","kind":"completion","result":{"changed":true,"uploaded":1,"server_copied":1,"upload_bytes":5242880,"directories_created":1,"deleted":0,"renamed":0,"moved":0,"moved_by_tier":{"rename-identity":0,"copy-then-delete":0,"content":0},"moves_declined":{"local-twin-present":0,"archived-remote-only":0,"fresh-copy":0,"remote-changed-since-verified":0,"no-rename-evidence":0},"move_fallbacks":0,"move_sources_kept":[],"deletes_skipped":0,"kept_deletes_uploaded":0,"changed_during_run":0,"failed":false,"outcome":"complete","deferred":[],"link_guard_unchecked":0,"mtime_not_kept":0,"skipped":0,"incomplete_listings":0,"incomplete_listing_folders":[],"recovered":{"retries":0,"reauthentications":0,"reauthentication_failures":0,"keepalive_failures":0,"server_tasks_not_stopped":0,"server_copy_fallbacks":0},"request_floor":{"session_touches_skipped":2,"getinfo_batches":1,"getinfo_requests_saved":3,"getinfo_batch_fallbacks":0,"ancestor_cache_hits":1,"list_waves_parallel":1,"list_folders_parallel":4,"md5_lanes":4,"md5_lanes_widened":0,"md5_lanes_narrowed":0,"dns_lookups":1,"dns_reused":2,"dns_pins_dropped":0},"elapsed_ms":8421}}
 ```
 
 A plan-only NDJSON stream ends after its last action. An unchanged sync emits the summary followed

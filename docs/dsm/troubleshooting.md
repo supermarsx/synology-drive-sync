@@ -1006,7 +1006,8 @@ owner's record is never deleted. If a record cannot be put back (exit `75`) it i
 
 The SPK must run where the source is locally readable. File Station server-side copy/move works only
 inside one authenticated target NAS. A renamed or moved source file whose content File Station's MD5
-proves a NAS file holds is moved there on that NAS (Rename or CopyMove) instead of uploaded, and on a
+proves a NAS file holds, and whose rename the package's verified-pair index shows, is moved there on
+that NAS (Rename or CopyMove) instead of uploaded, and on a
 DSM without Rename a unique same-basename match may still be reused by the guarded cross-parent copy,
 but NAS A cannot directly instruct NAS B to copy bytes from NAS A.
 

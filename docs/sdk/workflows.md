@@ -39,8 +39,10 @@ The engine presents an immutable `PlanSummary` exactly once after current invent
 mutation. It exposes ordered `PlannedChange` entries, operation, remote path, optional source, bytes,
 and reason plus aggregate create/copy/upload/delete/protected/unchanged counts. A move is a
 `PlanOperation::MoveRemoteContent` change whose source is the NAS file moved and whose reason is its
-steps (`rename`, `move` or `move-then-rename`); `PlanSummary::moves()` counts them and
-`PlanSummary::move_fallbacks()` names the new files uploaded instead, with their cause. The plan-decision
+steps and tier, as `rename (content)`; `PlanSummary::moves()` counts them,
+`PlanSummary::move_fallbacks()` names the new files uploaded instead, with their cause, and
+`PlanSummary::moves_declined()` counts those no NAS file was tied to. Without deletion the SDK moves
+nothing: it keeps no verified-pair index to tell a rename from an archive. The plan-decision
 callback returns `PreviewOnly` or `Apply`.
 
 ## Execute and observe

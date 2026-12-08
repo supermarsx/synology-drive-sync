@@ -23,7 +23,7 @@ create a missing destination below an existing writable share.
 - The local source is opened read-only and is never intentionally modified.
 - Remote paths are normalized and kept beneath the configured destination root.
 - Missing directories are created shallowest-first, including empty directories.
-- Default content comparison requires size and File Station's server-side MD5 to match; a modification time that moved alone never causes a re-upload. Deleting a remote file or reusing one for a server-side copy needs the complete MD5, IEEE CRC32 and SHA-256 fingerprint. A local rename or move is carried by moving the NAS file (File Station Rename or CopyMove) when its size and server-side MD5 prove the content equal, with or without deletion, and is never counted as a deletion.
+- Default content comparison requires size and File Station's server-side MD5 to match; a modification time that moved alone never causes a re-upload. Deleting a remote file or reusing one for a server-side copy needs the complete MD5, IEEE CRC32 and SHA-256 fingerprint. A local rename or move is carried by moving the NAS file (File Station Rename or CopyMove), proven by its server-side MD5 and, without deletion, shown by the verified-pair index to be that file renamed or moved; it is never counted as a deletion, and an archived remote-only file is never renamed away.
 - Uploads are verified against the local bytes and then checked again by a final rescan and replan.
 - Remote deletion is disabled by default and guarded by explicit per-profile and aggregate limits.
 - Cancellation requests cooperative shutdown and prevents the later deletion phase from starting.

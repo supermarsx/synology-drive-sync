@@ -109,7 +109,7 @@ A successful result is:
   "schema": "sdsync.ffi-result.v1",
   "ok": true,
   "outcome": {
-    "plan": { "changes": [], "creates": 0, "copies": 0, "uploads": 0, "deletes": 0, "unchanged_files": 0, "protected_entries": 0, "upload_bytes": 0, "renames": 0, "moves": 0, "move_fallbacks": [], "skipped": [], "link_guard_unchecked": 0 },
+    "plan": { "changes": [], "creates": 0, "copies": 0, "uploads": 0, "deletes": 0, "unchanged_files": 0, "protected_entries": 0, "upload_bytes": 0, "renames": 0, "moves": 0, "move_fallbacks": [], "moves_declined": {}, "skipped": [], "link_guard_unchecked": 0 },
     "applied": false,
     "reconciled": false,
     "execution": null,
@@ -133,7 +133,9 @@ short). When `execution` is not `null` it holds `deleted`, `created`, `copied`, 
 `renamed`, `moved` (renames and moves carried on the NAS instead of uploaded), `move_fallbacks` (planned
 moves uploaded instead) and `move_sources_kept` (sources a mirror run kept because their move fell
 back). In `plan`, a move is a change with `operation` `move-remote-content`, `moves` counts them, and
-`move_fallbacks` lists each new file uploaded instead (`relative`, `from_relative`, `cause`). The
+`move_fallbacks` lists each new file uploaded instead (`relative`, `from_relative`, `cause`), and
+`moves_declined` counts by cause the new files no NAS file was tied to (the FFI, like the SDK, keeps no
+verified-pair index, so without deletion nothing is moved). The
 `operation` vocabulary of plan changes and mutation events can grow: ignore one you do not know. `link_guard_unchecked` (in `outcome` and in `outcome.plan`) counts NAS folders DSM listed
 without a real path, so the link guard could not check them for symbolic links; it is a lasting warning
 and `0` means the guard ran everywhere. `plan.skipped` lists the paths the plan declines to carry. The reason names and which of

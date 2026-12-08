@@ -52,6 +52,13 @@ restore) that keeps size and mtime.
   server-side copy can use it (both need a full fingerprint read from the bytes), and a pair that
   differed is never stored. The worst a wrong record can do is skip an upload of a pair whose every
   fact held.
+- **It tells a rename from an archive.** Without `--delete`, a NAS file is moved to a renamed source
+  file's new name only when its record shows the local copy at its old name is gone and the new file
+  is that file (the same device and inode, size and modification time) or a copy that kept its time,
+  and the NAS file's listing facts are still the recorded ones. A NAS file with no record was already
+  remote-only, an archive, and is never renamed away. The record only selects the NAS file: the move
+  is still proven by File Station's live MD5. See
+  [Renames and moves](configuration/safety.md#renames-and-moves).
 - **The canary.** Every run re-verifies `--pair-index-canary` stored pairs live (default 25, or 2 on
   a run scoped below the source root with `--scope`). If one disagrees, the whole index is
   discarded, every pair is verified live in the same run, and the disagreement is named

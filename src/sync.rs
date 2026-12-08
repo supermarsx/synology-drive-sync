@@ -1575,10 +1575,11 @@ pub enum ExecutionEvent {
         to_remote_path: String,
     },
     /// A local rename or move carried on the NAS by File Station Rename or CopyMove, instead of
-    /// an upload: nothing crossed the wire.
+    /// an upload: nothing crossed the wire. `tier` is what tied the new file to the NAS file.
     Moved {
         from_remote_path: String,
         to_remote_path: String,
+        tier: crate::plan::MoveTier,
     },
     /// A planned move that did not happen before any bytes moved, uploaded instead in the same
     /// run, and why. Observed like any upload.
@@ -1655,9 +1656,10 @@ impl std::fmt::Display for ExecutionEvent {
             Self::Moved {
                 from_remote_path,
                 to_remote_path,
+                tier,
             } => write!(
                 formatter,
-                "moved on the NAS: {from_remote_path} -> {to_remote_path}"
+                "moved on the NAS ({tier}): {from_remote_path} -> {to_remote_path}"
             ),
             Self::MoveFallbackUploaded {
                 relative,
@@ -1707,6 +1709,8 @@ pub struct ExecutionReport {
     pub renamed: usize,
     /// Local renames and moves carried on the NAS, instead of uploaded.
     pub moved: usize,
+    /// The same moves by what tied each new file to its NAS file.
+    pub moved_by_tier: BTreeMap<crate::plan::MoveTier, usize>,
     /// Planned moves uploaded instead, each with its cause and named by an
     /// [`ExecutionEvent::MoveFallbackUploaded`]. Counted in `uploaded` too.
     pub move_fallbacks: Vec<crate::plan::MoveFallback>,
@@ -3259,10 +3263,12 @@ fn execute_moves<O: SyncOperations>(
             MoveOutcome::Moved => {
                 breaker.accepted();
                 completed.moved += 1;
+                *completed.moved_by_tier.entry(action.tier).or_default() += 1;
                 cancellation.tick();
                 report(ExecutionEvent::Moved {
                     from_remote_path: action.from_remote_path.clone(),
                     to_remote_path: action.to_remote_path.clone(),
+                    tier: action.tier,
                 });
             }
             MoveOutcome::Deferred(reason, detail, refusal) => {
@@ -3739,9 +3745,10 @@ pub fn populate_plan_digests_with_listings(
     incomplete: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Vec<DeferredPath>> {
-    // No move proofs here: a caller that plans moves (`server_rename`) passes its scope and its
-    // Rename support through `populate_plan_digests_evidenced`.
+    // No move proofs here: a caller that plans moves (`server_rename`) passes its scope, its
+    // Rename support and its rename evidence through `populate_plan_digests_evidenced`.
     let root_scope = crate::plan::Scope::root();
+    let no_evidence = crate::plan::RenameEvidence::default();
     populate_plan_digests_evidenced(
         client,
         local,
@@ -3754,6 +3761,7 @@ pub fn populate_plan_digests_with_listings(
             delete,
             incomplete,
             scope: &root_scope,
+            rename_evidence: &no_evidence,
         },
         None,
         cancellation,
@@ -3774,6 +3782,10 @@ pub struct DigestSelection<'a> {
     pub incomplete: &'a [String],
     /// The run's scope: a move's source must lie in it, as a deletion's must.
     pub scope: &'a crate::plan::Scope,
+    /// What the verified-pair index recorded about remote-only files' local twins: under
+    /// `delete = false` no remote-only file without such a record is a move source, so none is
+    /// read for a proof. See [`crate::plan::RenameEvidence`].
+    pub rename_evidence: &'a crate::plan::RenameEvidence,
 }
 
 impl DigestSelection<'_> {
@@ -3784,6 +3796,7 @@ impl DigestSelection<'_> {
             server_copy: self.server_copy,
             server_rename: self.server_rename,
             scope: self.scope,
+            evidence: self.rename_evidence,
         }
     }
 }
@@ -4949,6 +4962,7 @@ pub fn reconciliation_options(run: &PlanOptions, compare: CompareMode) -> PlanOp
         server_copy: run.server_copy,
         server_rename: run.server_rename,
         scope: run.scope.clone(),
+        rename_evidence: run.rename_evidence.clone(),
     }
 }
 
@@ -5905,6 +5919,7 @@ mod tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1,
@@ -7938,6 +7953,7 @@ mod tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 0,
@@ -9735,6 +9751,7 @@ mod tests {
             expected_size: 1,
             content_md5: digest,
             proof: crate::integrity::ContentMatch::Md5Only,
+            tier: crate::plan::MoveTier::Content,
             source_snapshot: file_snapshot(7, None),
             steps,
             mirror,
@@ -9775,6 +9792,7 @@ mod tests {
             renames: Vec::new(),
             move_fallbacks: Vec::new(),
             move_sources_kept: Vec::new(),
+            moves_declined: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 0,
@@ -9876,11 +9894,12 @@ mod tests {
             [ExecutionEvent::Moved {
                 from_remote_path: "/share/root/a/old.txt".to_owned(),
                 to_remote_path: "/share/root/a/new.txt".to_owned(),
+                tier: crate::plan::MoveTier::Content,
             }]
         );
         assert_eq!(
             events[0].to_string(),
-            "moved on the NAS: /share/root/a/old.txt -> /share/root/a/new.txt"
+            "moved on the NAS (content): /share/root/a/old.txt -> /share/root/a/new.txt"
         );
         assert_eq!(nas_paths(&nas), ["/share/root/a/new.txt"]);
         assert_eq!(

@@ -161,12 +161,14 @@ tiering client) or leave it out with `.sdsyncignore`/`--exclude` to silence the 
 
 ### Renamed and moved files
 
-A file renamed or moved in the source is carried on the NAS when File Station's server-side MD5 of a
-NAS file nothing local pairs with equals the new file's: the NAS file is moved to the new name (one
-`Rename` in the same folder, one `CopyMove` to another folder), nothing is uploaded, and the old name
-does not stay behind, with or without `--delete`. A move is never counted as a deletion. A renamed
-folder is carried file by file, and without `--delete` its emptied old folder stays. A rename that
-cannot be carried is uploaded and named with its cause. See
+A file renamed or moved in the source is carried on the NAS: the NAS file is moved to the new name
+(one `Rename` in the same folder, one `CopyMove` to another folder), nothing is uploaded, and the old
+name does not stay behind. File Station's server-side MD5 proves the content; without `--delete`, the
+verified-pair index (`--pair-index`) must also show the old name's local copy was renamed (the same
+inode) or copied and deleted keeping its time, so a file that was already remote-only is never renamed
+away. The index needs a Unix source (an SMB share mounted on Linux, the DSM package): on Windows,
+renamed files are uploaded unless the run deletes. A move is never counted as a deletion. A renamed
+folder is carried file by file, and without `--delete` its emptied old folder stays. See
 [Comparison, exclusions, and deletion](configuration/safety.md#renames-and-moves). Case-only renames
 follow their own rules, below.
 
