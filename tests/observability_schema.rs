@@ -223,6 +223,22 @@ fn copy_fields() -> Value {
     })
 }
 
+fn move_fields() -> Value {
+    json!({
+        "from_relative": "draft/report.bin",
+        "from_remote_path": "/team/export/draft/report.bin",
+        "to_relative": "final/report-v2.bin",
+        "to_remote_path": "/team/export/final/report-v2.bin",
+        "expected_size": 4096,
+        "content_md5": DIGEST,
+        "steps": "move-then-rename",
+        "intermediate_remote_path": "/team/export/final/report.bin",
+        "proof": "md5",
+        "source_snapshot_guard": snapshot("file", 4096, None, true),
+        "verified_upload_fallback": "only-before-bytes-move",
+    })
+}
+
 fn representative_plan() -> Value {
     json!({
         "skipped": [
@@ -258,11 +274,23 @@ fn representative_plan() -> Value {
             },
         ],
         "link_guard_unchecked": 0,
+        "move_fallbacks": [{
+            "relative": "payload.bin",
+            "from_relative": "older/payload.bin",
+            "cause": "content-differs",
+        }],
+        "move_sources_kept": [{
+            "relative": "older/kept.bin",
+            "remote_path": "/team/export/older/kept.bin",
+            "cause": "move-fell-back-delete-next-run",
+        }],
         "summary": {
             "uploads": 1,
             "upload_bytes": 8192,
             "server_copy_fallback_bytes": 4096,
             "server_copies": 1,
+            "moves": 1,
+            "move_fallbacks": 1,
             "directories": 1,
             "deletions": 2,
             "renames": 1,
@@ -283,6 +311,7 @@ fn representative_plan() -> Value {
                 "remote_path": "/team/export",
                 "reason": "missing-remote",
             }],
+            "moves": [move_fields()],
             "copies": [copy_fields()],
             "uploads": [{
                 "relative": "payload.bin",
@@ -347,6 +376,9 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "directories_created": 1,
                 "deleted": 2,
                 "renamed": 1,
+                "moved": 0,
+                "move_fallbacks": 0,
+                "move_sources_kept": [],
                 "deletes_skipped": 1,
                 "kept_deletes_uploaded": 1,
                 "changed_during_run": 0,
@@ -372,6 +404,8 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
             "upload_bytes": 8192,
             "server_copy_fallback_bytes": 4096,
             "server_copies": 1,
+            "moves": 1,
+            "move_fallbacks": 1,
             "directories": 1,
             "deletions": 2,
             "renames": 1,
@@ -399,6 +433,12 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
             let mut record = copy_fields();
             record["schema"] = json!("sdsync.plan-action.v1");
             record["action"] = json!("copy-remote-content");
+            record
+        },
+        {
+            let mut record = move_fields();
+            record["schema"] = json!("sdsync.plan-action.v1");
+            record["action"] = json!("move-remote-content");
             record
         },
         json!({
@@ -438,6 +478,9 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "directories_created": 1,
                 "deleted": 2,
                 "renamed": 0,
+                "moved": 0,
+                "move_fallbacks": 0,
+                "move_sources_kept": [],
                 "deletes_skipped": 0,
                 "kept_deletes_uploaded": 0,
                 "changed_during_run": 2,
@@ -465,6 +508,9 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "directories_created": 0,
                 "deleted": 0,
                 "renamed": 0,
+                "moved": 0,
+                "move_fallbacks": 0,
+                "move_sources_kept": [],
                 "deletes_skipped": 0,
                 "kept_deletes_uploaded": 0,
                 "changed_during_run": 0,
@@ -514,6 +560,9 @@ fn strict_schema_accepts_runtime_server_copy_and_guard_shapes() {
                 "directories_created": 3,
                 "deleted": 0,
                 "renamed": 0,
+                "moved": 0,
+                "move_fallbacks": 0,
+                "move_sources_kept": [],
                 "deletes_skipped": 0,
                 "kept_deletes_uploaded": 0,
                 "changed_during_run": 0,
@@ -573,7 +622,7 @@ fn strict_schema_pins_the_deferral_vocabulary() {
         "kind": "completion",
         "result": {
             "changed": false, "uploaded": 0, "server_copied": 0, "upload_bytes": 0,
-            "directories_created": 0, "deleted": 0, "renamed": 0, "deletes_skipped": 0,
+            "directories_created": 0, "deleted": 0, "renamed": 0, "moved": 0, "move_fallbacks": 0, "move_sources_kept": [], "deletes_skipped": 0,
             "kept_deletes_uploaded": 0, "changed_during_run": 0, "failed": false,
             "outcome": "partial", "deferred": [], "link_guard_unchecked": 0, "mtime_not_kept": 0, "skipped": 0, "incomplete_listings": 0, "incomplete_listing_folders": [], "recovered": {"retries": 0, "reauthentications": 0, "reauthentication_failures": 0, "keepalive_failures": 0, "server_tasks_not_stopped": 0, "server_copy_fallbacks": 0}, "request_floor": {"session_touches_skipped": 0, "getinfo_batches": 0, "getinfo_requests_saved": 0, "getinfo_batch_fallbacks": 0, "ancestor_cache_hits": 0, "list_waves_parallel": 0, "list_folders_parallel": 0, "md5_lanes": 4, "md5_lanes_widened": 0, "md5_lanes_narrowed": 0, "dns_lookups": 1, "dns_reused": 0, "dns_pins_dropped": 0}, "elapsed_ms": 1,
         },
@@ -598,6 +647,34 @@ fn strict_schema_rejects_missing_or_unknown_server_copy_fields() {
     let mut unknown = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
     unknown["plan"]["summary"]["server_copy_mode"] = json!("implicit");
     assert!(validate(&schema, &schema, &unknown, "$").is_err());
+
+    // The move vocabulary is as strict: a missing count, an unknown step, proof or cause, and a
+    // missing fallback list are each refused.
+    let mut missing_moves = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
+    missing_moves["plan"]["summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("moves");
+    assert!(validate(&schema, &schema, &missing_moves, "$").is_err());
+    for (pointer, value) in [
+        ("/plan/actions/moves/0/steps", json!("teleport")),
+        ("/plan/actions/moves/0/proof", json!("crc32")),
+        ("/plan/move_fallbacks/0/cause", json!("ambiguous")),
+        ("/plan/move_sources_kept/0/cause", json!("deleted")),
+    ] {
+        let mut invalid = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            validate(&schema, &schema, &invalid, "$").is_err(),
+            "{pointer} accepted an unknown value"
+        );
+    }
+    let mut no_fallbacks = json!({"schema": "sdsync.plan.v1", "plan": representative_plan()});
+    no_fallbacks["plan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("move_fallbacks");
+    assert!(validate(&schema, &schema, &no_fallbacks, "$").is_err());
 }
 
 #[test]
@@ -871,8 +948,8 @@ struct Scenario {
 impl Scenario {
     /// One offline mirror that provokes every plan action kind at once: a remote directory
     /// standing where a file belongs, a remote file standing where a directory belongs, a
-    /// cross-parent rename the planner can satisfy with a verified server copy, a stale remote
-    /// subtree, and one already-matching file.
+    /// cross-parent rename the planner carries as a server-side move, a stale remote subtree, and
+    /// one already-matching file.
     fn every_plan_action(label: &str) -> Self {
         let fixture = TestDir::new(label);
         let server = MockFileStation::start();
@@ -907,6 +984,15 @@ impl Scenario {
         server.add_file(&format!("{remote}/stale/gone.bin"), b"stale", 1_700_000_002);
 
         Self::assemble(fixture, server, remote)
+    }
+
+    /// [`Self::every_plan_action`] on a DSM without File Station Rename, where the cross-parent
+    /// rename is still a verified server copy and its source's deletion carries a destination
+    /// guard.
+    fn server_copy(label: &str) -> Self {
+        let scenario = Self::every_plan_action(label);
+        scenario.server.withhold_api("SYNO.FileStation.Rename");
+        scenario
     }
 
     /// A purely additive mirror. Progress rendering is suppressed whenever command output is
@@ -989,13 +1075,7 @@ impl Scenario {
 }
 
 fn assert_every_action_kind_is_present(actions: &Value, document: &Value) {
-    for kind in [
-        "pre_deletes",
-        "creates",
-        "copies",
-        "uploads",
-        "post_deletes",
-    ] {
+    for kind in ["pre_deletes", "creates", "moves", "uploads", "post_deletes"] {
         assert!(
             !actions[kind]
                 .as_array()
@@ -1005,6 +1085,16 @@ fn assert_every_action_kind_is_present(actions: &Value, document: &Value) {
              became vacuous: {document}"
         );
     }
+}
+
+fn assert_a_guarded_server_copy_is_present(actions: &Value, document: &Value) {
+    assert!(
+        !actions["copies"]
+            .as_array()
+            .expect("copy actions")
+            .is_empty(),
+        "the server-copy scenario stopped exercising copies: {document}"
+    );
     assert!(
         actions["post_deletes"]
             .as_array()
@@ -1030,6 +1120,39 @@ fn real_plan_json_and_ndjson_stdout_conform_to_the_shipped_schema() {
     assert_real_output_valid(&schema, &document, source);
     assert_eq!(document["schema"], "sdsync.plan.v1");
     assert_every_action_kind_is_present(&document["plan"]["actions"], &document);
+
+    // A DSM without Rename still plans the verified server copy and its guarded deletion.
+    let copying = Scenario::server_copy("schema-real-plan-copy");
+    let source = "plan --output json (no Rename)";
+    let (stdout, _) = copying.run(
+        &["--quiet", "--progress", "never", "--output", "json", "plan"],
+        &destructive,
+    );
+    let copy_document = json_document(&stdout, source);
+    assert_real_output_valid(&schema, &copy_document, source);
+    assert_a_guarded_server_copy_is_present(&copy_document["plan"]["actions"], &copy_document);
+    let source = "plan --output ndjson (no Rename)";
+    let (stdout, _) = copying.run(
+        &[
+            "--quiet",
+            "--progress",
+            "never",
+            "--output",
+            "ndjson",
+            "plan",
+        ],
+        &destructive,
+    );
+    let copy_records = json_records(&stdout, source);
+    for record in &copy_records {
+        assert_real_output_valid(&schema, record, source);
+    }
+    assert!(
+        copy_records
+            .iter()
+            .any(|record| record["action"] == "copy-remote-content"),
+        "{copy_records:?}"
+    );
 
     let source = "plan --output ndjson";
     let (stdout, _) = scenario.run(
@@ -1057,10 +1180,10 @@ fn real_plan_json_and_ndjson_stdout_conform_to_the_shipped_schema() {
     assert_eq!(
         observed,
         std::collections::BTreeSet::from([
-            "copy-remote-content",
             "create-directory",
             "delete",
             "delete-conflict",
+            "move-remote-content",
             "upload",
         ]),
         "the NDJSON conformance sample stopped covering every action record: {records:?}"

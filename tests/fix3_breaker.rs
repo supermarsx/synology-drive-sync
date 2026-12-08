@@ -422,8 +422,9 @@ fn moved_file_fixture(label: &str, destination: &str) -> Fixture {
     fixture
 }
 
-/// G-4 (re4 inverted): a copy that fails the same way every time (FAT32's 4 GiB limit, 1006) is
-/// uploaded in the same run, and the next run has nothing to do. It used to be partial forever.
+/// G-4 (re4 inverted): a move whose CopyMove fails the same way every time (FAT32's 4 GiB limit,
+/// 1006) having moved nothing is uploaded in the same run, named, and the next run has nothing to
+/// do. A copy failing so used to be partial forever.
 #[test]
 fn a_deterministically_failing_server_copy_is_uploaded_in_the_same_run() {
     let fixture = moved_file_fixture("fix3-re4", "/team/re4");
@@ -437,7 +438,7 @@ fn a_deterministically_failing_server_copy_is_uploaded_in_the_same_run() {
             .as_deref()
     );
     assert_eq!(
-        json(&first)["result"]["recovered"]["server_copy_fallbacks"],
+        json(&first)["result"]["move_fallbacks"],
         1,
         "{}",
         describe(&first)
@@ -455,12 +456,31 @@ fn a_deterministically_failing_server_copy_is_uploaded_in_the_same_run() {
     assert_eq!(fixture.count(UPLOAD), 1, "nothing more to upload");
 }
 
+/// [`moved_file_fixture`], with four other NAS files of the same name, size and time but other
+/// content, in folders that sort first: they rank above the moved file's old copy, so no move is
+/// proven, and the unique strong match is still a verified server copy.
+fn copied_file_fixture(label: &str, destination: &str) -> Fixture {
+    let fixture = moved_file_fixture(label, destination);
+    let mtime = mtime_seconds(&fixture.source.join("new/item.bin"));
+    for decoy in ["a1", "a2", "a3", "a4"] {
+        fixture
+            .server
+            .add_directory(&format!("{destination}/{decoy}"));
+        fixture.server.add_file(
+            &format!("{destination}/{decoy}/item.bin"),
+            &copy_payload(format!("other content in {decoy}").as_bytes()),
+            mtime,
+        );
+    }
+    fixture
+}
+
 /// Atomic deposit: a failed copy that left a partial file at its destination (which was absent
 /// when the copy started, so nobody else wrote it) has the partial file deleted, named
 /// `deposit-copy-partial-removed`, and the file is uploaded in the same run.
 #[test]
 fn a_failed_copy_that_left_a_partial_file_is_removed_and_uploaded_in_the_same_run() {
-    let fixture = moved_file_fixture("fix3-partial-atomic", "/team/partial");
+    let fixture = copied_file_fixture("fix3-partial-atomic", "/team/partial");
     fixture
         .server
         .fail_next_copy_status_with_envelope_leaving_partial(1006, 4);
@@ -482,9 +502,8 @@ fn a_failed_copy_that_left_a_partial_file_is_removed_and_uploaded_in_the_same_ru
     );
 }
 
-/// G-4, direct deposit: a failed copy that left a partial file at the destination is not
-/// uploaded over in that run. It is the transient `server-copy-failed` once, and the next run
-/// replaces it.
+/// G-4: a failed move that left a partial file at the destination is not uploaded over in that
+/// run. It is the transient `server-copy-failed` once, and the next run replaces it.
 #[test]
 fn a_failed_copy_that_left_a_partial_file_converges_in_one_more_run() {
     let fixture = moved_file_fixture("fix3-partial", "/team/partial");
@@ -499,7 +518,7 @@ fn a_failed_copy_that_left_a_partial_file_converges_in_one_more_run() {
         deferred[0]["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("the destination now holds an entry"),
+            .contains("nothing was uploaded over either"),
         "{deferred}"
     );
     let second = fixture.sync("/team/partial", &["--deposit", "direct"]);

@@ -376,6 +376,26 @@ fn validated_scope_path(value: &str) -> Result<String> {
 /// any size.
 pub const SERVER_COPY_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The most NAS files whose server-side MD5 one new local file may ask for, to prove a move.
+///
+/// The best-ranked ones: the same name first, then an agreeing modification time, then the same
+/// folder. Any candidate that proves equal holds the same bytes, so four is plenty for a rename and
+/// bounds what a new file that merely shares its size with many remote-only files costs.
+pub const MOVE_PROOF_CANDIDATES_PER_FILE: usize = 4;
+
+/// The most move-proof MD5 tasks one run asks File Station for, over every new local file.
+///
+/// Spent on every new file's best candidate first, then on the others' second to fourth, so a
+/// renamed folder of this many files is carried whole. A new file whose candidates did not fit is
+/// uploaded, named `move-proof-budget`. Each task is a few requests and a read on the NAS, never a
+/// transfer, and content mode already asks one per same-size pair it compares; the cap keeps a
+/// first run against a destination full of remote-only files of common sizes from spending its time
+/// on proofs.
+pub const MOVE_PROOF_MD5_BUDGET: usize = 4096;
+
+/// Why a source a mirror run planned to move is kept for its next run instead of deleted.
+pub const MOVE_SOURCE_KEPT_CAUSE: &str = "move-fell-back-delete-next-run";
+
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
     pub delete: bool,
@@ -383,6 +403,10 @@ pub struct PlanOptions {
     pub max_delete: usize,
     pub compare: CompareMode,
     pub server_copy: bool,
+    /// Whether this DSM offers File Station Rename, which every move needs: a move to another
+    /// folder also needs CopyMove ([`Self::server_copy`]). Without it a renamed file is uploaded
+    /// under its new name, named `rename-unsupported`.
+    pub server_rename: bool,
     /// Restricts which remote entries mirror deletion may consider.
     ///
     /// A scoped inventory also carries the directories between the destination root and the
@@ -392,6 +416,32 @@ pub struct PlanOptions {
     /// deletable. Deletion is confined to the scope here rather than left to the empty-source
     /// fuse to catch by accident.
     pub scope: Scope,
+}
+
+impl PlanOptions {
+    /// What move planning reads of these options.
+    pub fn moves(&self) -> MoveOptions<'_> {
+        MoveOptions {
+            compare: self.compare,
+            delete: self.delete,
+            server_copy: self.server_copy,
+            server_rename: self.server_rename,
+            scope: &self.scope,
+        }
+    }
+}
+
+/// What move planning, and the digest pass that proves a move, need to know about the run.
+#[derive(Clone, Copy, Debug)]
+pub struct MoveOptions<'a> {
+    pub compare: CompareMode,
+    /// Decides the spelling resolution, as everywhere else in planning.
+    pub delete: bool,
+    /// CopyMove is available: a move to another folder.
+    pub server_copy: bool,
+    /// Rename is available: every move.
+    pub server_rename: bool,
+    pub scope: &'a Scope,
 }
 
 /// Why the planner scheduled an action. Every variant names what the planner actually observed:
@@ -546,6 +596,181 @@ pub struct RenameAction {
     pub kind: EntryKind,
 }
 
+/// A local rename or move carried on the NAS, instead of uploading the file under its new name.
+///
+/// Planned only on proof: the NAS file `from` is remote-only, has the new local file's size, and
+/// File Station's server-side MD5 of it equals the MD5 of the new file's live local fingerprint.
+/// Nothing is downloaded for the proof, and the move destroys no bytes: they keep existing under
+/// the new name. A move is never a deletion. It is outside [`SyncPlan::delete_count`], so
+/// `max_delete`, `--max-total-delete` and the empty-source fuse do not count it, under `delete =
+/// false` as under `delete = true`.
+///
+/// Every failure before bytes move falls back to a verified upload in the same run, named with its
+/// cause; the source is then kept (and, under a mirror run, deleted by the next one).
+#[derive(Clone, Debug)]
+pub struct MoveAction {
+    /// The NAS file carried, as the plan found it.
+    pub from_relative: String,
+    pub from_remote_path: String,
+    /// Where the NAS file's local counterpart would be (its old local spelling). The executor
+    /// re-checks it is still absent: a file back at its old name is not moved away from it.
+    pub from_local_relative: String,
+    /// The new local file.
+    pub to_relative: String,
+    /// The NAS path an upload of the new file would have written, verbatim.
+    pub to_remote_path: String,
+    pub local: LocalEntry,
+    pub expected_size: u64,
+    /// The new file's MD5, which File Station's MD5 of the source equalled.
+    pub content_md5: ContentMd5,
+    /// What the comparison established: MD5 (the server-side digest) or every digest.
+    pub proof: ContentMatch,
+    /// The source as listed: kind, size and modification time, re-checked before the move.
+    pub source_snapshot: RemoteSnapshot,
+    pub steps: MoveSteps,
+    /// The run deletes remote-only entries. A move that falls back to an upload then keeps its
+    /// source for the next mirror run, named [`MOVE_SOURCE_KEPT_CAUSE`], instead of deleting it.
+    pub mirror: bool,
+}
+
+/// The File Station requests one move takes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MoveSteps {
+    /// The same folder: one Rename to the new name.
+    Rename { new_name: String },
+    /// Another folder, the same name: one CopyMove with `remove_src`.
+    Move { destination_folder: String },
+    /// Another folder and a new name: the CopyMove first, to `intermediate` (the new folder, the
+    /// old name), then the Rename. The step with the most ways to fail runs while nothing has
+    /// changed yet, and what a failed Rename leaves is in the folder the user is looking at, where
+    /// the next run pairs it as a same-folder rename.
+    MoveThenRename {
+        destination_folder: String,
+        intermediate: String,
+        new_name: String,
+    },
+}
+
+impl MoveSteps {
+    /// The wire name, as the plan document publishes it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rename { .. } => "rename",
+            Self::Move { .. } => "move",
+            Self::MoveThenRename { .. } => "move-then-rename",
+        }
+    }
+
+    /// Where the first step of a two-step move leaves the file.
+    pub fn intermediate(&self) -> Option<&str> {
+        match self {
+            Self::MoveThenRename { intermediate, .. } => Some(intermediate),
+            Self::Rename { .. } | Self::Move { .. } => None,
+        }
+    }
+}
+
+/// Why a new local file with a move candidate was uploaded instead of carried by a move.
+///
+/// The wire names ([`Self::as_str`]) are part of the plan and result documents.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum MoveFallbackCause {
+    /// Every candidate's server-side MD5 differs from the new file's.
+    ContentDiffers,
+    /// No MD5 could be had for a candidate (the NAS has no MD5 API, or could not compute it).
+    Md5Unavailable,
+    /// The run's move-proof MD5 budget ([`MOVE_PROOF_MD5_BUDGET`]) was spent before this file.
+    ProofBudget,
+    /// The NAS lacks the File Station API the move needs (Rename, or CopyMove for another folder).
+    RenameUnsupported,
+    /// A move to another folder and a new name passes through the old name in the new folder,
+    /// and that name is taken, or another file of the plan is written there.
+    IntermediateTaken,
+    /// Every candidate proven equal was already carried to another new file.
+    CandidateTaken,
+    /// A path of the move has a comma whose part before it is another NAS entry (NAS question N1).
+    CommaAmbiguous,
+    /// The old name exists locally again, or its absence could not be established.
+    OldNameBack,
+    /// The NAS file is no longer what the plan proved.
+    SourceChanged,
+    /// File Station did not carry the move (the task did not start, or failed with nothing at the
+    /// destination).
+    MoveFailed,
+}
+
+impl MoveFallbackCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentDiffers => "content-differs",
+            Self::Md5Unavailable => "md5-unavailable",
+            Self::ProofBudget => "move-proof-budget",
+            Self::RenameUnsupported => "rename-unsupported",
+            Self::IntermediateTaken => "intermediate-taken",
+            Self::CandidateTaken => "candidate-taken",
+            Self::CommaAmbiguous => "comma-ambiguous",
+            Self::OldNameBack => "old-name-back",
+            Self::SourceChanged => "source-changed",
+            Self::MoveFailed => "move-failed",
+        }
+    }
+
+    /// One phrase for an operator.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ContentDiffers => "no NAS file of its size has its content",
+            Self::Md5Unavailable => "the NAS gave no MD5 to prove a candidate equal",
+            Self::ProofBudget => "the run's move-proof budget was spent",
+            Self::RenameUnsupported => "this DSM lacks the File Station API the move needs",
+            Self::IntermediateTaken => "the name the move passes through is taken",
+            Self::CandidateTaken => "every NAS file proven equal was carried to another file",
+            Self::CommaAmbiguous => "a comma in its NAS path makes the move unsafe",
+            Self::OldNameBack => "its old name exists locally again",
+            Self::SourceChanged => "the NAS file changed after planning",
+            Self::MoveFailed => "File Station did not carry the move",
+        }
+    }
+
+    /// Every cause, so readers can be checked against the whole vocabulary.
+    pub const ALL: [Self; 10] = [
+        Self::ContentDiffers,
+        Self::Md5Unavailable,
+        Self::ProofBudget,
+        Self::RenameUnsupported,
+        Self::IntermediateTaken,
+        Self::CandidateTaken,
+        Self::CommaAmbiguous,
+        Self::OldNameBack,
+        Self::SourceChanged,
+        Self::MoveFailed,
+    ];
+}
+
+impl std::fmt::Display for MoveFallbackCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A new local file the plan uploads although a NAS file could have been moved to it, and why.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveFallback {
+    /// The new local file, uploaded instead.
+    pub relative: String,
+    /// The best-ranked NAS file the move would have carried, when one was asked about.
+    pub from_relative: Option<String>,
+    pub cause: MoveFallbackCause,
+}
+
+/// A NAS file a mirror run keeps instead of deleting, because it was planned as the source of a
+/// move that fell back to an upload. Named [`MOVE_SOURCE_KEPT_CAUSE`]; the next mirror run deletes
+/// it under its usual guard. Nothing was downloaded to guard its deletion in this run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeptMoveSource {
+    pub relative: String,
+    pub remote_path: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncPlan {
     /// The local tree this plan was derived from.
@@ -572,11 +797,19 @@ pub struct SyncPlan {
     pub rules: IgnoreRules,
     pub pre_deletes: Vec<DeleteAction>,
     pub creates: Vec<CreateAction>,
+    /// Local renames and moves carried on the NAS. Executed after folder creates, before copies
+    /// and uploads.
+    pub moves: Vec<MoveAction>,
     pub copies: Vec<CopyAction>,
     pub uploads: Vec<UploadAction>,
     pub post_deletes: Vec<DeleteAction>,
     /// Case-only renames, deepest first. Executed last.
     pub renames: Vec<RenameAction>,
+    /// New local files with a move candidate that are uploaded instead, each with its cause.
+    pub move_fallbacks: Vec<MoveFallback>,
+    /// NAS files a mirror run keeps for its next run, because a move planned from them fell back
+    /// to an upload (see [`KeptMoveSource`]).
+    pub move_sources_kept: Vec<KeptMoveSource>,
     pub unchanged_files: usize,
     pub protected_entries: usize,
     pub upload_bytes: u64,
@@ -611,10 +844,13 @@ impl SyncPlan {
             rules,
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: Vec::new(),
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 0,
@@ -625,6 +861,7 @@ impl SyncPlan {
         }
     }
 
+    /// Deletions only: a move is never one.
     pub fn delete_count(&self) -> usize {
         self.pre_deletes.len() + self.post_deletes.len()
     }
@@ -632,6 +869,7 @@ impl SyncPlan {
     pub fn is_empty(&self) -> bool {
         self.pre_deletes.is_empty()
             && self.creates.is_empty()
+            && self.moves.is_empty()
             && self.copies.is_empty()
             && self.uploads.is_empty()
             && self.post_deletes.is_empty()
@@ -1076,10 +1314,13 @@ pub fn build_plan(
         rules: rules.clone(),
         pre_deletes: Vec::new(),
         creates: Vec::new(),
+        moves: Vec::new(),
         copies: Vec::new(),
         uploads: Vec::new(),
         post_deletes: Vec::new(),
         renames: Vec::new(),
+        move_fallbacks: Vec::new(),
+        move_sources_kept: Vec::new(),
         unchanged_files: 0,
         protected_entries: 0,
         upload_bytes: 0,
@@ -1217,8 +1458,29 @@ pub fn build_plan(
         }
     }
 
+    // Before server copies: a proven move carries a rename without duplicating it, and its
+    // source is never a copy source.
+    let moved = replace_uploads_with_moves(&mut plan, local, remote, rules, options, &resolution)?;
     if options.compare == CompareMode::Content {
-        replace_uploads_with_server_copies(&mut plan, local, remote, rules, options, &resolution)?;
+        replace_uploads_with_server_copies(
+            &mut plan,
+            local,
+            remote,
+            rules,
+            options,
+            &resolution,
+            &moved,
+        )?;
+        // A new file a server copy carries after all is not uploaded: it is no move fallback.
+        if !plan.copies.is_empty() && !plan.move_fallbacks.is_empty() {
+            let copied: HashSet<&str> = plan
+                .copies
+                .iter()
+                .map(|action| action.to_relative.as_str())
+                .collect();
+            plan.move_fallbacks
+                .retain(|fallback| !copied.contains(fallback.relative.as_str()));
+        }
     }
 
     // Deepest first: each rename names its parent by the spelling the parent still has, because
@@ -1343,6 +1605,27 @@ pub fn build_plan(
             if shield.covers(&entry.relative) || resolution.is_leftover(&entry.relative) {
                 continue;
             }
+            // A move is never a deletion: the file goes on existing under its new name.
+            if moved.contains(&entry.relative) {
+                continue;
+            }
+            // Its digest is the server-side MD5 alone: the digest pass read it to prove a move and,
+            // because it was about to be moved, did not download its deletion guard. The move was
+            // not planned after all (its new file was left out of the run), so the file is kept for
+            // the next mirror run, which deletes it under its usual guard, and named.
+            if options.compare.requires_deletion_digest()
+                && entry.kind == EntryKind::File
+                && entry.size > 0
+                && entry
+                    .content_md5
+                    .is_some_and(|digest| !digest.has_full_proof())
+            {
+                plan.move_sources_kept.push(KeptMoveSource {
+                    relative: entry.relative.clone(),
+                    remote_path: entry.remote_path.clone(),
+                });
+                continue;
+            }
             if entry.kind == EntryKind::Directory && protected_dirs.contains(&entry.relative) {
                 // Kept because an excluded or DSM-managed entry beneath it is never deleted. Named
                 // once, at the topmost such folder, so a folder deleted locally does not survive on
@@ -1373,6 +1656,26 @@ pub fn build_plan(
                 type_conflict: false,
                 snapshot: deletion_snapshot(entry, &remote.entries, options.compare)?,
                 destination_guard: None,
+            });
+        }
+        // A folder holding a kept move source is not empty, and a non-recursive delete of it could
+        // only be refused: kept with it. The source is named; the folder goes with it next run.
+        if !plan.move_sources_kept.is_empty() {
+            let kept: BTreeSet<&str> = plan
+                .move_sources_kept
+                .iter()
+                .map(|source| source.relative.as_str())
+                .collect();
+            plan.post_deletes.retain(|action| {
+                let prefix = format!("{}/", action.relative);
+                action.kind != EntryKind::Directory
+                    || !kept
+                        .range::<str, _>((
+                            std::ops::Bound::Included(prefix.as_str()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .is_some_and(|candidate| candidate.starts_with(&prefix))
             });
         }
         // One index of the copies by source, rather than a scan of every copy per deletion: a
@@ -2107,19 +2410,22 @@ pub fn force_uploads(
 ) -> Result<usize> {
     let mut forced = 0;
     for relative in relatives {
-        let planned = plan
-            .uploads
-            .iter()
-            .any(|action| action.local.relative == *relative)
-            || plan
-                .copies
+        let planned =
+            plan.uploads
                 .iter()
-                .any(|action| action.to_relative == *relative)
-            || plan
-                .pre_deletes
-                .iter()
-                .chain(&plan.post_deletes)
-                .any(|action| action.relative == *relative);
+                .any(|action| action.local.relative == *relative)
+                || plan
+                    .copies
+                    .iter()
+                    .any(|action| action.to_relative == *relative)
+                || plan.moves.iter().any(|action| {
+                    action.to_relative == *relative || action.from_relative == *relative
+                })
+                || plan
+                    .pre_deletes
+                    .iter()
+                    .chain(&plan.post_deletes)
+                    .any(|action| action.relative == *relative);
         if planned {
             continue;
         }
@@ -2274,6 +2580,7 @@ fn replace_uploads_with_server_copies(
     rules: &IgnoreRules,
     options: &PlanOptions,
     resolution: &Resolution,
+    moved: &BTreeSet<String>,
 ) -> Result<()> {
     let pairs = &resolution.pairs;
     let shield = &resolution.shield;
@@ -2321,6 +2628,7 @@ fn replace_uploads_with_server_copies(
             || pairs.local_of(local, &entry.relative).is_some()
             || is_protected(entry, rules, pairs)
             || predeleted.contains(entry.relative.as_str())
+            || moved.contains(&entry.relative)
             || shield.covers(&entry.relative)
             || resolution.is_leftover(&entry.relative)
         {
@@ -2396,6 +2704,652 @@ fn replace_uploads_with_server_copies(
     }
     plan.uploads = kept;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Rename and move carry
+//
+// A local rename is a new local name the NAS lacks (`U`, a missing-remote upload) and an old NAS
+// name nothing local pairs with (`R`, a remote-only file). Without this, `U` was uploaded in full
+// and `R` stayed under `delete = false`, a duplicate. When File Station's server-side MD5 of `R`
+// equals the MD5 of `U`'s live local fingerprint, `R` is moved to `U`'s name instead.
+//
+// Candidates are keyed on size alone: whether this NAS keeps the modification time an upload
+// sends is not known, so the time and the name only rank candidates. The metadata modes also
+// require the time to agree, because a moved entry whose time disagrees would be uploaded by the
+// next run as `mtime-differs`. Every rule here is pure and shared by the digest pass, which asks
+// File Station for exactly the MD5s this matching reads, and by `build_plan`.
+// ---------------------------------------------------------------------------
+
+/// The move-proof digests a plan needs, beside the comparison and strong selections.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MoveProofSelection {
+    /// NAS files whose server-side MD5 may prove a move. Never downloaded for it.
+    pub remote: BTreeSet<String>,
+    /// New local files whose live fingerprint the proof compares with. Content mode fingerprints
+    /// them anyway; the metadata modes read nothing else.
+    pub local: BTreeSet<String>,
+}
+
+/// The digests a move proof reads: for each new local file, the MD5 of its best-ranked candidates
+/// ([`MOVE_PROOF_CANDIDATES_PER_FILE`]), within the run's budget ([`MOVE_PROOF_MD5_BUDGET`]).
+pub fn select_move_proof_digests(
+    local: &LocalInventory,
+    remote: &RemoteInventory,
+    rules: &IgnoreRules,
+    options: MoveOptions<'_>,
+) -> MoveProofSelection {
+    let resolution = resolve(local, remote, rules, options.delete, Vec::new());
+    let mut selection = MoveProofSelection::default();
+    for file in move_candidates(local, remote, rules, &resolution, options) {
+        if file.selected.is_empty() {
+            continue;
+        }
+        selection.local.insert(file.local.relative.clone());
+        selection
+            .remote
+            .extend(file.selected.iter().map(|source| source.relative.clone()));
+    }
+    selection
+}
+
+/// The NAS files the digests already read make move sources: the matching [`build_plan`] makes
+/// from the same inputs.
+///
+/// Content mode asks this before it downloads deletion guards: a file about to be moved is not
+/// deleted, so its guard is never downloaded. One that is not moved after all keeps the MD5 only,
+/// and `build_plan` keeps it for the next mirror run ([`KeptMoveSource`]).
+pub fn planned_move_sources(
+    local: &LocalInventory,
+    remote: &RemoteInventory,
+    rules: &IgnoreRules,
+    options: MoveOptions<'_>,
+) -> BTreeSet<String> {
+    let resolution = resolve(local, remote, rules, options.delete, Vec::new());
+    let candidates = move_candidates(local, remote, rules, &resolution, options);
+    let (matched, _) = match_moves(local, remote, &resolution.pairs, &candidates);
+    matched
+        .into_iter()
+        .map(|matched| matched.source.relative.clone())
+        .collect()
+}
+
+/// One new local file a move could carry, and the NAS files ranked for it.
+struct CandidateFile<'a> {
+    local: &'a LocalEntry,
+    /// Its NAS spelling: where an upload of it writes.
+    remote_relative: String,
+    /// Its best-ranked candidates whose MD5 the run asks for, best first.
+    selected: Vec<&'a RemoteEntry>,
+    /// The run's budget left out one of its ranked candidates.
+    cut: bool,
+    /// This DSM lacks the API every one of its candidates would need.
+    unsupported: bool,
+}
+
+/// The new local files with a move candidate, in local order, each with its ranked selection.
+fn move_candidates<'a>(
+    local: &'a LocalInventory,
+    remote: &'a RemoteInventory,
+    rules: &IgnoreRules,
+    resolution: &Resolution,
+    options: MoveOptions<'_>,
+) -> Vec<CandidateFile<'a>> {
+    // A forced run promises an unconditional upload of every file.
+    if options.compare == CompareMode::Force {
+        return Vec::new();
+    }
+    let pairs = &resolution.pairs;
+    let mut files = Vec::new();
+    let mut sizes = HashSet::new();
+    for entry in local.entries.values() {
+        // An empty file has one possible content and costs nothing to upload, so it is never a
+        // candidate: every empty NAS file would prove equal to it.
+        if entry.kind != EntryKind::File
+            || entry.size == 0
+            || resolution.shield.covers(&entry.relative)
+            || pairs.remote_of(remote, &entry.relative).is_some()
+        {
+            continue;
+        }
+        sizes.insert(entry.size);
+        files.push(entry);
+    }
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let index = SourceIndex::build(local, remote, rules, resolution, options.scope, &sizes);
+    let mtime_required = options.compare != CompareMode::Content;
+    let mut candidates = Vec::new();
+    let mut ranked_all = Vec::new();
+    for entry in files {
+        let seconds = agreeing_seconds(entry.mtime_ms);
+        if !index.has_any(entry.size, &seconds, mtime_required) {
+            continue;
+        }
+        let remote_relative = pairs.remote_relative(&entry.relative).into_owned();
+        let (parent, name) = relative_parent_and_name(&remote_relative);
+        // Every move needs Rename; one to another folder also needs CopyMove.
+        let ranked = if options.server_rename {
+            index.ranked(
+                entry.size,
+                name,
+                parent,
+                &seconds,
+                mtime_required,
+                !options.server_copy,
+            )
+        } else {
+            Vec::new()
+        };
+        candidates.push(CandidateFile {
+            local: entry,
+            remote_relative: remote_relative.clone(),
+            selected: Vec::new(),
+            cut: false,
+            unsupported: ranked.is_empty(),
+        });
+        ranked_all.push(ranked);
+    }
+    // The budget goes to every new file's best candidate first, then to the rest, so it carries as
+    // many renames as it can. A NAS file already selected costs nothing more.
+    let mut budget: HashSet<&str> = HashSet::new();
+    for rank in 0..MOVE_PROOF_CANDIDATES_PER_FILE {
+        for (file, ranked) in candidates.iter_mut().zip(&ranked_all) {
+            let Some(source) = ranked.get(rank) else {
+                continue;
+            };
+            if budget.contains(source.relative.as_str()) || budget.len() < MOVE_PROOF_MD5_BUDGET {
+                budget.insert(&source.relative);
+                file.selected.push(source);
+            } else {
+                file.cut = true;
+            }
+        }
+    }
+    candidates
+}
+
+/// The NAS seconds a local modification time agrees with ([`mtimes_agree`]): its floor and its
+/// rounding, one value when they coincide.
+fn agreeing_seconds(mtime_ms: i64) -> Vec<i64> {
+    let floored = mtime_ms.div_euclid(1000);
+    let rounded = mtime_ms.saturating_add(500).div_euclid(1000);
+    if floored == rounded {
+        vec![floored]
+    } else {
+        vec![floored, rounded]
+    }
+}
+
+/// Whether a remote file may be the source of a move: remote-only, and nothing the plan must leave
+/// as it is. The union of a server copy source's filters and the mirror deletion gate's.
+fn is_move_source(
+    entry: &RemoteEntry,
+    local: &LocalInventory,
+    rules: &IgnoreRules,
+    resolution: &Resolution,
+    scope: &Scope,
+) -> bool {
+    entry.kind == EntryKind::File
+        && entry.size > 0
+        && resolution.pairs.local_of(local, &entry.relative).is_none()
+        && !is_protected(entry, rules, &resolution.pairs)
+        && !resolution.shield.covers(&entry.relative)
+        && !resolution.is_leftover(&entry.relative)
+        && !has_local_file_ancestor(&entry.relative, local)
+        && scope.contains(&entry.relative, false)
+}
+
+/// The possible move sources of the sizes a new local file has, indexed so that the best-ranked
+/// candidates of each new file are found without scanning every file of its size: planning stays
+/// linear when thousands of files share one size (a renamed folder of equal-sized files).
+///
+/// Each list is in path order, which is remote-path order, the ranking's last key.
+#[derive(Default)]
+struct SourceIndex<'a> {
+    by_size: HashMap<u64, Vec<&'a RemoteEntry>>,
+    by_name: HashMap<(u64, &'a str), Vec<&'a RemoteEntry>>,
+    by_name_second: HashMap<(u64, &'a str, i64), Vec<&'a RemoteEntry>>,
+    by_second: HashMap<(u64, i64), Vec<&'a RemoteEntry>>,
+    by_parent: HashMap<(u64, &'a str), Vec<&'a RemoteEntry>>,
+    by_parent_second: HashMap<(u64, &'a str, i64), Vec<&'a RemoteEntry>>,
+}
+
+impl<'a> SourceIndex<'a> {
+    fn build(
+        local: &LocalInventory,
+        remote: &'a RemoteInventory,
+        rules: &IgnoreRules,
+        resolution: &Resolution,
+        scope: &Scope,
+        sizes: &HashSet<u64>,
+    ) -> Self {
+        let mut index = Self::default();
+        for entry in remote.entries.values() {
+            if !sizes.contains(&entry.size)
+                || !is_move_source(entry, local, rules, resolution, scope)
+            {
+                continue;
+            }
+            let size = entry.size;
+            let second = entry.mtime_seconds;
+            let (parent, name) = relative_parent_and_name(&entry.relative);
+            index.by_size.entry(size).or_default().push(entry);
+            index.by_name.entry((size, name)).or_default().push(entry);
+            index
+                .by_name_second
+                .entry((size, name, second))
+                .or_default()
+                .push(entry);
+            index
+                .by_second
+                .entry((size, second))
+                .or_default()
+                .push(entry);
+            index
+                .by_parent
+                .entry((size, parent))
+                .or_default()
+                .push(entry);
+            index
+                .by_parent_second
+                .entry((size, parent, second))
+                .or_default()
+                .push(entry);
+        }
+        index
+    }
+
+    fn has_any(&self, size: u64, seconds: &[i64], mtime_required: bool) -> bool {
+        if mtime_required {
+            seconds
+                .iter()
+                .any(|second| self.by_second.contains_key(&(size, *second)))
+        } else {
+            self.by_size.contains_key(&size)
+        }
+    }
+
+    /// The best [`MOVE_PROOF_CANDIDATES_PER_FILE`] candidates of a new file, best first: the same
+    /// name first, then an agreeing modification time, then the same folder, then path order.
+    ///
+    /// The six classes this ranking defines are read in order from the index, and each class is
+    /// read only while fewer candidates than wanted were found. A class's filter skips only members
+    /// of an earlier class, each of which was read whole and so holds fewer than wanted: the work
+    /// per new file is bounded however many files share its size.
+    fn ranked(
+        &self,
+        size: u64,
+        name: &str,
+        parent: &str,
+        seconds: &[i64],
+        mtime_required: bool,
+        same_folder_only: bool,
+    ) -> Vec<&'a RemoteEntry> {
+        let mut ranked: Vec<&'a RemoteEntry> = Vec::with_capacity(MOVE_PROOF_CANDIDATES_PER_FILE);
+        let agrees = |entry: &RemoteEntry| seconds.contains(&entry.mtime_seconds);
+        let named = |entry: &RemoteEntry| relative_parent_and_name(&entry.relative).1 == name;
+        let beside = |entry: &RemoteEntry| relative_parent_and_name(&entry.relative).0 == parent;
+        let floor = seconds[0];
+        let round = seconds.last().copied().unwrap_or(floor);
+        let second = round != floor;
+        // The same name and an agreeing time, in another folder (the same folder and the same name
+        // is the new file's own path, which the NAS lacks).
+        if !same_folder_only {
+            take_ranked(
+                &mut ranked,
+                merged(
+                    listed(self.by_name_second.get(&(size, name, floor))),
+                    listed(
+                        second
+                            .then(|| self.by_name_second.get(&(size, name, round)))
+                            .flatten(),
+                    ),
+                ),
+            );
+            // The same name, another time.
+            if !mtime_required {
+                take_ranked(
+                    &mut ranked,
+                    listed(self.by_name.get(&(size, name)))
+                        .iter()
+                        .copied()
+                        .filter(|entry| !agrees(entry)),
+                );
+            }
+        }
+        // Another name and an agreeing time, in the same folder.
+        take_ranked(
+            &mut ranked,
+            merged(
+                listed(self.by_parent_second.get(&(size, parent, floor))),
+                listed(
+                    second
+                        .then(|| self.by_parent_second.get(&(size, parent, round)))
+                        .flatten(),
+                ),
+            ),
+        );
+        // Another name and an agreeing time, in another folder.
+        if !same_folder_only {
+            take_ranked(
+                &mut ranked,
+                merged(
+                    listed(self.by_second.get(&(size, floor))),
+                    listed(second.then(|| self.by_second.get(&(size, round))).flatten()),
+                )
+                .filter(|entry| !named(entry) && !beside(entry)),
+            );
+        }
+        if !mtime_required {
+            // Another name and another time, in the same folder.
+            take_ranked(
+                &mut ranked,
+                listed(self.by_parent.get(&(size, parent)))
+                    .iter()
+                    .copied()
+                    .filter(|entry| !agrees(entry)),
+            );
+            // Everything else of the size.
+            if !same_folder_only {
+                take_ranked(
+                    &mut ranked,
+                    listed(self.by_size.get(&size))
+                        .iter()
+                        .copied()
+                        .filter(|entry| !named(entry) && !beside(entry) && !agrees(entry)),
+                );
+            }
+        }
+        ranked
+    }
+}
+
+/// Append a ranking class to `ranked` until it holds [`MOVE_PROOF_CANDIDATES_PER_FILE`].
+///
+/// Checked before each element is drawn: a class's filter may have to skip every remaining member
+/// of its size to find nothing, which only a ranking that still wants a candidate may pay for.
+fn take_ranked<'a>(
+    ranked: &mut Vec<&'a RemoteEntry>,
+    mut class: impl Iterator<Item = &'a RemoteEntry>,
+) {
+    while ranked.len() < MOVE_PROOF_CANDIDATES_PER_FILE {
+        let Some(entry) = class.next() else {
+            return;
+        };
+        ranked.push(entry);
+    }
+}
+
+/// An index list, or none.
+fn listed<'s, 'a>(list: Option<&'s Vec<&'a RemoteEntry>>) -> &'s [&'a RemoteEntry] {
+    list.map_or(&[], Vec::as_slice)
+}
+
+/// Two lists in path order, merged in path order.
+fn merged<'s, 'a: 's>(
+    mut first: &'s [&'a RemoteEntry],
+    mut second: &'s [&'a RemoteEntry],
+) -> impl Iterator<Item = &'a RemoteEntry> + 's {
+    std::iter::from_fn(move || match (first.split_first(), second.split_first()) {
+        (Some((left, rest)), Some((right, _))) if left.relative <= right.relative => {
+            first = rest;
+            Some(*left)
+        }
+        (_, Some((right, rest))) => {
+            second = rest;
+            Some(*right)
+        }
+        (Some((left, rest)), None) => {
+            first = rest;
+            Some(*left)
+        }
+        (None, None) => None,
+    })
+}
+
+/// The steps of a move, between root-relative NAS spellings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RelativeSteps {
+    Rename,
+    Move,
+    MoveThenRename { intermediate: String },
+}
+
+fn relative_steps(to_relative: &str, from_relative: &str) -> RelativeSteps {
+    let (to_parent, to_name) = relative_parent_and_name(to_relative);
+    let (from_parent, from_name) = relative_parent_and_name(from_relative);
+    if to_parent == from_parent {
+        RelativeSteps::Rename
+    } else if to_name == from_name {
+        RelativeSteps::Move
+    } else if to_parent.is_empty() {
+        RelativeSteps::MoveThenRename {
+            intermediate: from_name.to_owned(),
+        }
+    } else {
+        RelativeSteps::MoveThenRename {
+            intermediate: format!("{to_parent}/{from_name}"),
+        }
+    }
+}
+
+/// What a comparison of a new file with a candidate established; `None` when a digest is missing.
+fn move_proof(local: &LocalEntry, source: &RemoteEntry) -> Option<ContentMatch> {
+    let (Some(local_digest), Some(remote_digest)) = (local.content_md5, source.content_md5) else {
+        return None;
+    };
+    Some(local_digest.compare_content(&remote_digest))
+}
+
+/// A new file matched with the NAS file a move carries to it.
+struct MatchedMove<'a> {
+    /// Index into the candidate list.
+    file: usize,
+    source: &'a RemoteEntry,
+    steps: RelativeSteps,
+    proof: ContentMatch,
+}
+
+/// Match new files with proven sources, each source at most once, the new files in local order
+/// and each one's candidates best first.
+///
+/// Candidates proven equal hold identical bytes, so moving any of them is correct: several proven
+/// candidates are not an ambiguity. A new file falls back to an upload only when none of its
+/// candidates proves equal and is still free, each named with its cause.
+fn match_moves<'a>(
+    local: &LocalInventory,
+    remote: &RemoteInventory,
+    pairs: &Correspondence,
+    candidates: &[CandidateFile<'a>],
+) -> (Vec<MatchedMove<'a>>, Vec<MoveFallback>) {
+    // The name a two-step move passes through must be free on the NAS and in the plan: a local
+    // entry there is written, created or kept there by this run.
+    let taken = |relative: &str| {
+        remote.entries.contains_key(relative)
+            || local
+                .entries
+                .contains_key(pairs.local_relative(relative).as_ref())
+    };
+    let mut used: HashSet<&str> = HashSet::new();
+    let mut matched = Vec::new();
+    let mut fallbacks = Vec::new();
+    for (index, file) in candidates.iter().enumerate() {
+        if file.unsupported {
+            fallbacks.push(MoveFallback {
+                relative: file.local.relative.clone(),
+                from_relative: None,
+                cause: MoveFallbackCause::RenameUnsupported,
+            });
+            continue;
+        }
+        let (mut used_up, mut intermediate_taken) = (false, false);
+        // The first candidate with no MD5: named, as the one the proof could not read.
+        let mut missing: Option<&RemoteEntry> = None;
+        let mut found = None;
+        for source in &file.selected {
+            let proof = match move_proof(file.local, source) {
+                None => {
+                    missing = missing.or(Some(*source));
+                    continue;
+                }
+                Some(ContentMatch::Differs) => continue,
+                Some(proof) => proof,
+            };
+            if used.contains(source.relative.as_str()) {
+                used_up = true;
+                continue;
+            }
+            let steps = relative_steps(&file.remote_relative, &source.relative);
+            if let RelativeSteps::MoveThenRename { intermediate } = &steps
+                && taken(intermediate)
+            {
+                intermediate_taken = true;
+                continue;
+            }
+            found = Some((*source, steps, proof));
+            break;
+        }
+        match found {
+            Some((source, steps, proof)) => {
+                used.insert(&source.relative);
+                matched.push(MatchedMove {
+                    file: index,
+                    source,
+                    steps,
+                    proof,
+                });
+            }
+            None => {
+                let (cause, named) = if intermediate_taken {
+                    (MoveFallbackCause::IntermediateTaken, None)
+                } else if used_up {
+                    (MoveFallbackCause::CandidateTaken, None)
+                } else if file.cut {
+                    (MoveFallbackCause::ProofBudget, None)
+                } else if let Some(source) = missing {
+                    (MoveFallbackCause::Md5Unavailable, Some(source))
+                } else {
+                    (MoveFallbackCause::ContentDiffers, None)
+                };
+                fallbacks.push(MoveFallback {
+                    relative: file.local.relative.clone(),
+                    from_relative: named
+                        .or(file.selected.first().copied())
+                        .map(|source| source.relative.clone()),
+                    cause,
+                });
+            }
+        }
+    }
+    (matched, fallbacks)
+}
+
+/// Replace each missing-remote upload a proven move carries with that move, and name every other
+/// new file that had a candidate. Returns the NAS files moved, which are not deleted.
+fn replace_uploads_with_moves(
+    plan: &mut SyncPlan,
+    local: &LocalInventory,
+    remote: &RemoteInventory,
+    rules: &IgnoreRules,
+    options: &PlanOptions,
+    resolution: &Resolution,
+) -> Result<BTreeSet<String>> {
+    let candidates = move_candidates(local, remote, rules, resolution, options.moves());
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let (matched, fallbacks) = match_moves(local, remote, &resolution.pairs, &candidates);
+    let uploads: HashMap<&str, usize> = plan
+        .uploads
+        .iter()
+        .enumerate()
+        .filter(|(_, upload)| {
+            upload.reason == ChangeReason::MissingRemote && upload.expected_remote.is_none()
+        })
+        .map(|(index, upload)| (upload.local.relative.as_str(), index))
+        .collect();
+    let mut replacements: BTreeMap<usize, MoveAction> = BTreeMap::new();
+    for matched in matched {
+        let file = &candidates[matched.file];
+        // Every candidate is an unpaired, unshielded local file, which the loop above scheduled
+        // as a missing-remote upload. Anything else is a planner defect: fail closed.
+        let index = *uploads.get(file.local.relative.as_str()).ok_or_else(|| {
+            Error::Message(format!(
+                "move planning found no missing-remote upload of {:?}; nothing was planned",
+                file.local.relative
+            ))
+        })?;
+        let upload = &plan.uploads[index];
+        let source = matched.source;
+        let content_md5 = upload.local.content_md5.ok_or_else(|| {
+            Error::Message(format!(
+                "move planning proved {:?} without its local digest; nothing was planned",
+                file.local.relative
+            ))
+        })?;
+        let (to_folder, to_name) = crate::path::parent_and_name(&upload.remote_path)?;
+        let (_, from_name) = crate::path::parent_and_name(&source.remote_path)?;
+        let steps = match matched.steps {
+            RelativeSteps::Rename => MoveSteps::Rename {
+                new_name: to_name.to_owned(),
+            },
+            RelativeSteps::Move => MoveSteps::Move {
+                destination_folder: to_folder.to_owned(),
+            },
+            RelativeSteps::MoveThenRename { .. } => MoveSteps::MoveThenRename {
+                destination_folder: to_folder.to_owned(),
+                intermediate: format!("{to_folder}/{from_name}"),
+                new_name: to_name.to_owned(),
+            },
+        };
+        replacements.insert(
+            index,
+            MoveAction {
+                from_relative: source.relative.clone(),
+                from_remote_path: source.remote_path.clone(),
+                from_local_relative: resolution
+                    .pairs
+                    .local_relative(&source.relative)
+                    .into_owned(),
+                to_relative: upload.local.relative.clone(),
+                to_remote_path: upload.remote_path.clone(),
+                local: upload.local.clone(),
+                expected_size: upload.local.size,
+                content_md5,
+                proof: matched.proof,
+                source_snapshot: RemoteSnapshot {
+                    kind: EntryKind::File,
+                    size: source.size,
+                    mtime_seconds: source.mtime_seconds,
+                    content_md5: None,
+                    require_mtime: true,
+                },
+                steps,
+                mirror: options.delete,
+            },
+        );
+    }
+    plan.move_fallbacks.extend(fallbacks);
+    let moved: BTreeSet<String> = replacements
+        .values()
+        .map(|action| action.from_relative.clone())
+        .collect();
+    if replacements.is_empty() {
+        return Ok(moved);
+    }
+    let mut kept = Vec::with_capacity(plan.uploads.len() - replacements.len());
+    for (index, upload) in plan.uploads.drain(..).enumerate() {
+        if let Some(action) = replacements.remove(&index) {
+            plan.upload_bytes = plan.upload_bytes.saturating_sub(upload.local.size);
+            plan.moves.push(action);
+        } else {
+            kept.push(upload);
+        }
+    }
+    plan.uploads = kept;
+    Ok(moved)
 }
 
 fn remote_subtree<'a>(
@@ -2611,6 +3565,12 @@ fn sort_plan(plan: &mut SyncPlan) {
             .cmp(&depth(&right.relative))
             .then_with(|| left.relative.cmp(&right.relative))
     });
+    plan.moves
+        .sort_by(|left, right| left.to_relative.cmp(&right.to_relative));
+    plan.move_fallbacks
+        .sort_by(|left, right| left.relative.cmp(&right.relative));
+    plan.move_sources_kept
+        .sort_by(|left, right| left.relative.cmp(&right.relative));
     plan.copies
         .sort_by(|left, right| left.to_relative.cmp(&right.to_relative));
     plan.uploads
@@ -3353,6 +4313,7 @@ mod tests {
             max_delete: 100,
             compare: CompareMode::Metadata,
             server_copy: false,
+            server_rename: false,
             scope: Scope::root(),
         }
     }
@@ -3365,8 +4326,18 @@ mod tests {
         PlanOptions {
             compare: CompareMode::Content,
             server_copy,
+            server_rename: false,
             scope: Scope::root(),
             ..options(delete)
+        }
+    }
+
+    /// The same options on a DSM that offers Rename, as every DSM 7 does: renames and moves are
+    /// carried on the NAS.
+    fn with_rename(options: PlanOptions) -> PlanOptions {
+        PlanOptions {
+            server_rename: true,
+            ..options
         }
     }
 
@@ -4665,6 +5636,22 @@ mod tests {
             timings.push(started.elapsed().as_secs_f64());
             assert_eq!(plan.post_deletes.len(), count + 1);
             assert_eq!(plan.copies.len(), count);
+            // With Rename the same folder is moved, file by file, as far as the proof budget
+            // reaches, and nothing moved is deleted.
+            let moved = build_plan(
+                &root,
+                &local_inventory,
+                &remote_inventory,
+                &ignore,
+                &with_rename(options.clone()),
+            )
+            .unwrap();
+            assert_eq!(moved.moves.len(), count.min(MOVE_PROOF_MD5_BUDGET));
+            assert_eq!(
+                moved.copies.len() + moved.moves.len(),
+                count,
+                "the rest are copies"
+            );
         }
         // Linear is 4x for 4x the entries; quadratic is 16x. 10x leaves room for a noisy runner.
         let ratio = timings[1] / timings[0].max(1e-6);
@@ -5330,6 +6317,25 @@ mod tests {
         assert_eq!(guard.expected_size, COPY);
         assert_eq!(guard.expected_mtime_seconds, 3);
         assert_eq!(guard.local.relative, "new/report.bin");
+
+        // With Rename, the move replaces the copy: no duplicate is left under `delete = false`,
+        // and under a mirror the old path is moved, never deleted.
+        for delete in [false, true] {
+            let moved = build_plan(
+                &root,
+                &local,
+                &remote,
+                &rules(&[]),
+                &with_rename(content_options(delete, true)),
+            )
+            .unwrap();
+            assert!(moved.copies.is_empty());
+            assert!(moved.uploads.is_empty());
+            assert!(moved.post_deletes.is_empty());
+            assert_eq!(moved.moves.len(), 1);
+            assert_eq!(moved.moves[0].from_relative, "old/report.bin");
+            assert_eq!(moved.moves[0].steps.as_str(), "move");
+        }
     }
 
     #[test]
@@ -5366,6 +6372,23 @@ mod tests {
         // A mirror still guards the deletion of the old path with a strong fingerprint.
         let (_, strong) = select_plan_digests(&local, &remote, &rules(&[]), true, true, &[]);
         assert_eq!(strong, BTreeSet::from(["old/report.bin".to_owned()]));
+
+        // With Rename, a small file is moved too: proven by the server-side MD5 alone, which is
+        // the one digest asked for it, and never downloaded.
+        let moving = with_rename(content_options(false, true));
+        let proof = select_move_proof_digests(&local, &remote, &rules(&[]), moving.moves());
+        assert_eq!(proof.remote, BTreeSet::from(["old/report.bin".to_owned()]));
+        let moved = build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            &local,
+            &remote,
+            &rules(&[]),
+            &moving,
+        )
+        .unwrap();
+        assert!(moved.uploads.is_empty());
+        assert_eq!(moved.moves.len(), 1);
+        assert_eq!(moved.upload_bytes, 0);
     }
 
     #[test]
@@ -5389,6 +6412,33 @@ mod tests {
         .unwrap();
         assert_eq!(plan.uploads.len(), 1);
         assert!(plan.copies.is_empty());
+
+        // With Rename, content mode proves the content and the time only ranks: a move. The
+        // metadata modes require an agreeing time, so there the file is uploaded.
+        let root = RemoteRoot::parse("/share/root").unwrap();
+        let moved = build_plan(
+            &root,
+            &local,
+            &remote,
+            &rules(&[]),
+            &with_rename(content_options(false, true)),
+        )
+        .unwrap();
+        assert_eq!(moved.moves.len(), 1);
+        let metadata = build_plan(
+            &root,
+            &local,
+            &remote,
+            &rules(&[]),
+            &with_rename(PlanOptions {
+                server_copy: true,
+                ..options(false)
+            }),
+        )
+        .unwrap();
+        assert!(metadata.moves.is_empty());
+        assert!(metadata.move_fallbacks.is_empty(), "no candidate at all");
+        assert_eq!(metadata.uploads.len(), 1);
     }
 
     #[test]
@@ -5412,6 +6462,23 @@ mod tests {
         .unwrap();
         assert_eq!(plan.uploads.len(), 1);
         assert!(plan.copies.is_empty());
+
+        // A copy cannot change the basename; with Rename, the rename is carried in place.
+        let renamed = build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            &local,
+            &remote,
+            &rules(&[]),
+            &with_rename(content_options(false, true)),
+        )
+        .unwrap();
+        assert!(renamed.uploads.is_empty());
+        assert_eq!(
+            renamed.moves[0].steps,
+            MoveSteps::Rename {
+                new_name: "new.bin".to_owned()
+            }
+        );
     }
 
     #[test]
@@ -5436,6 +6503,20 @@ mod tests {
         .unwrap();
         assert_eq!(plan.uploads.len(), 1);
         assert!(plan.copies.is_empty());
+
+        // Two candidates proven equal hold the same bytes, so a move is not ambiguous: the first
+        // in path order is moved, and the other stays.
+        let moved = build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            &local,
+            &remote,
+            &rules(&[]),
+            &with_rename(content_options(false, true)),
+        )
+        .unwrap();
+        assert!(moved.uploads.is_empty());
+        assert_eq!(moved.moves.len(), 1);
+        assert_eq!(moved.moves[0].from_relative, "old-a/report.bin");
     }
 
     #[test]
@@ -5459,6 +6540,24 @@ mod tests {
         .unwrap();
         assert_eq!(plan.uploads.len(), 1);
         assert!(plan.copies.is_empty());
+
+        // Nor moved: a candidate has the new file's size.
+        let moving = with_rename(content_options(false, true));
+        assert!(
+            select_move_proof_digests(&local, &remote, &rules(&[]), moving.moves())
+                .remote
+                .is_empty()
+        );
+        let unmoved = build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            &local,
+            &remote,
+            &rules(&[]),
+            &moving,
+        )
+        .unwrap();
+        assert!(unmoved.moves.is_empty());
+        assert!(unmoved.move_fallbacks.is_empty());
     }
 
     #[test]
@@ -5947,6 +7046,7 @@ mod status_tests {
                 max_delete: 100,
                 compare: CompareMode::Force,
                 server_copy: false,
+                server_rename: false,
                 scope: Scope::root(),
             },
         )
@@ -5990,6 +7090,7 @@ mod status_tests {
                 max_delete: 100,
                 compare: CompareMode::Force,
                 server_copy: false,
+                server_rename: false,
                 scope: Scope::root(),
             },
         )
@@ -6280,6 +7381,7 @@ mod status_tests {
                 max_delete: 100,
                 compare: CompareMode::Metadata,
                 server_copy: false,
+                server_rename: false,
                 scope: Scope::root(),
             },
         )
@@ -6686,6 +7788,7 @@ mod scoped_deletion_tests {
             max_delete: 100,
             compare: CompareMode::Metadata,
             server_copy: false,
+            server_rename: false,
             scope,
         }
     }
@@ -7103,10 +8206,13 @@ mod resync_ticket_tests {
             rules: IgnoreRules::none(),
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads,
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes,
@@ -7377,5 +8483,819 @@ mod resync_ticket_tests {
             StateFilter::default(),
             StateFilter::Only(StateKind::ATTENTION.to_vec())
         );
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    const SIZE: u64 = 10;
+
+    fn local(entries: &[(&str, EntryKind, u64, i64)]) -> LocalInventory {
+        LocalInventory {
+            root: PathBuf::from("/source"),
+            entries: entries
+                .iter()
+                .map(|(relative, kind, size, mtime_ms)| {
+                    (
+                        (*relative).to_owned(),
+                        LocalEntry {
+                            relative: (*relative).to_owned(),
+                            full_path: PathBuf::from(relative),
+                            kind: *kind,
+                            size: *size,
+                            mtime_ms: *mtime_ms,
+                            identity: Default::default(),
+                            times: Default::default(),
+                            content_md5: None,
+                        },
+                    )
+                })
+                .collect(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn remote(entries: &[(&str, EntryKind, u64, i64)]) -> RemoteInventory {
+        RemoteInventory {
+            root_exists: true,
+            entries: entries
+                .iter()
+                .map(|(relative, kind, size, mtime_seconds)| {
+                    (
+                        (*relative).to_owned(),
+                        RemoteEntry {
+                            relative: (*relative).to_owned(),
+                            remote_path: format!("/share/root/{relative}"),
+                            kind: *kind,
+                            size: *size,
+                            mtime_seconds: *mtime_seconds,
+                            ctime_seconds: None,
+                            crtime_seconds: None,
+                            digest_nas_time: None,
+                            mount_point_type: None,
+                            content_md5: None,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        }
+    }
+
+    /// A live local fingerprint: MD5, CRC32 and SHA-256.
+    fn full(value: u8) -> ContentMd5 {
+        ContentMd5::from_digests([value; 16], u32::from(value), [value; 32])
+    }
+
+    /// File Station's server-side MD5 alone.
+    fn md5(value: u8) -> ContentMd5 {
+        ContentMd5::from_bytes([value; 16])
+    }
+
+    fn fingerprint(local: &mut LocalInventory, relative: &str, value: u8) {
+        local.entries.get_mut(relative).unwrap().content_md5 = Some(full(value));
+    }
+
+    fn served(remote: &mut RemoteInventory, relative: &str, value: u8) {
+        remote.entries.get_mut(relative).unwrap().content_md5 = Some(md5(value));
+    }
+
+    fn local_with(files: &[(&str, u64, i64, u8)]) -> LocalInventory {
+        let mut inventory = local(
+            &files
+                .iter()
+                .map(|(relative, size, mtime, _)| (*relative, EntryKind::File, *size, *mtime))
+                .collect::<Vec<_>>(),
+        );
+        for (relative, _, _, value) in files {
+            fingerprint(&mut inventory, relative, *value);
+        }
+        inventory
+    }
+
+    fn remote_without(remote: &RemoteInventory, gone: &[&str]) -> RemoteInventory {
+        RemoteInventory {
+            root_exists: remote.root_exists,
+            entries: remote
+                .entries
+                .iter()
+                .filter(|(relative, _)| !gone.contains(&relative.as_str()))
+                .map(|(relative, entry)| (relative.clone(), entry.clone()))
+                .collect(),
+        }
+    }
+
+    fn moving(delete: bool, compare: CompareMode) -> PlanOptions {
+        PlanOptions {
+            delete,
+            allow_empty_source: false,
+            max_delete: 100,
+            compare,
+            server_copy: true,
+            server_rename: true,
+            scope: Scope::root(),
+        }
+    }
+
+    fn plan(local: &LocalInventory, remote: &RemoteInventory, options: &PlanOptions) -> SyncPlan {
+        build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            local,
+            remote,
+            &IgnoreRules::none(),
+            options,
+        )
+        .unwrap()
+    }
+
+    fn proof(
+        local: &LocalInventory,
+        remote: &RemoteInventory,
+        options: &PlanOptions,
+    ) -> Vec<String> {
+        select_move_proof_digests(local, remote, &IgnoreRules::none(), options.moves())
+            .remote
+            .into_iter()
+            .collect()
+    }
+
+    fn causes(plan: &SyncPlan) -> Vec<(&str, Option<&str>, MoveFallbackCause)> {
+        plan.move_fallbacks
+            .iter()
+            .map(|fallback| {
+                (
+                    fallback.relative.as_str(),
+                    fallback.from_relative.as_deref(),
+                    fallback.cause,
+                )
+            })
+            .collect()
+    }
+
+    fn ranked_for(local: &LocalInventory, remote: &RemoteInventory) -> Vec<String> {
+        let resolution = resolve(local, remote, &IgnoreRules::none(), false, Vec::new());
+        let options = moving(false, CompareMode::Content);
+        let candidates = move_candidates(
+            local,
+            remote,
+            &IgnoreRules::none(),
+            &resolution,
+            options.moves(),
+        );
+        let [file] = candidates.as_slice() else {
+            panic!("one candidate file");
+        };
+        assert!(!file.cut);
+        file.selected
+            .iter()
+            .map(|source| source.relative.clone())
+            .collect()
+    }
+
+    /// A local rename in one folder: one Rename, nothing uploaded, nothing deleted, and under
+    /// `delete = false` the old name does not stay as a duplicate.
+    #[test]
+    fn a_same_folder_rename_is_one_rename_and_never_a_deletion() {
+        let mut local = local(&[
+            ("docs", EntryKind::Directory, 0, 0),
+            ("docs/new.txt", EntryKind::File, SIZE, 5_000),
+        ]);
+        let mut remote = remote(&[
+            ("docs", EntryKind::Directory, 0, 0),
+            ("docs/old.txt", EntryKind::File, SIZE, 5),
+        ]);
+        fingerprint(&mut local, "docs/new.txt", 1);
+        assert_eq!(
+            proof(&local, &remote, &moving(false, CompareMode::Content)),
+            ["docs/old.txt"]
+        );
+        served(&mut remote, "docs/old.txt", 1);
+
+        for delete in [false, true] {
+            let plan = plan(&local, &remote, &moving(delete, CompareMode::Content));
+            assert!(plan.uploads.is_empty());
+            assert_eq!(plan.upload_bytes, 0);
+            assert!(plan.post_deletes.is_empty(), "{:?}", plan.post_deletes);
+            assert_eq!(plan.delete_count(), 0);
+            assert!(plan.move_fallbacks.is_empty());
+            assert!(plan.move_sources_kept.is_empty());
+            let [action] = plan.moves.as_slice() else {
+                panic!("one move: {:?}", plan.moves);
+            };
+            assert_eq!(action.from_relative, "docs/old.txt");
+            assert_eq!(action.from_remote_path, "/share/root/docs/old.txt");
+            assert_eq!(action.from_local_relative, "docs/old.txt");
+            assert_eq!(action.to_relative, "docs/new.txt");
+            assert_eq!(action.to_remote_path, "/share/root/docs/new.txt");
+            assert_eq!(
+                action.steps,
+                MoveSteps::Rename {
+                    new_name: "new.txt".to_owned()
+                }
+            );
+            assert_eq!(action.steps.as_str(), "rename");
+            assert_eq!(action.steps.intermediate(), None);
+            assert_eq!(action.proof, ContentMatch::Md5Only);
+            assert_eq!(action.expected_size, SIZE);
+            assert_eq!(action.mirror, delete);
+            assert_eq!(
+                action.source_snapshot,
+                RemoteSnapshot {
+                    kind: EntryKind::File,
+                    size: SIZE,
+                    mtime_seconds: 5,
+                    content_md5: None,
+                    require_mtime: true,
+                }
+            );
+            assert!(!plan.is_empty());
+        }
+    }
+
+    /// The same name in another folder, large enough for a server copy and with a strong digest
+    /// that would have made it one: a move instead, which does not leave the old path behind.
+    #[test]
+    fn a_move_to_another_folder_keeping_its_name_is_one_move_not_a_copy() {
+        let mut local = local(&[(
+            "new/report.bin",
+            EntryKind::File,
+            SERVER_COPY_MIN_BYTES,
+            3_000,
+        )]);
+        let mut remote = remote(&[("old/report.bin", EntryKind::File, SERVER_COPY_MIN_BYTES, 3)]);
+        fingerprint(&mut local, "new/report.bin", 7);
+        remote
+            .entries
+            .get_mut("old/report.bin")
+            .unwrap()
+            .content_md5 = Some(full(7));
+        let plan = plan(&local, &remote, &moving(false, CompareMode::Content));
+        assert!(plan.copies.is_empty());
+        assert!(plan.uploads.is_empty());
+        let [action] = plan.moves.as_slice() else {
+            panic!("one move: {:?}", plan.moves);
+        };
+        assert_eq!(
+            action.steps,
+            MoveSteps::Move {
+                destination_folder: "/share/root/new".to_owned()
+            }
+        );
+        assert_eq!(action.steps.as_str(), "move");
+        assert_eq!(action.proof, ContentMatch::Strong);
+    }
+
+    /// Another folder and a new name: the CopyMove keeps the old name, then a Rename.
+    #[test]
+    fn a_move_to_another_folder_and_name_passes_through_the_old_name() {
+        let local_files = local_with(&[("b/y.bin", SIZE, 3_000, 2)]);
+        let mut remote = remote(&[("a/x.bin", EntryKind::File, SIZE, 3)]);
+        served(&mut remote, "a/x.bin", 2);
+        let plan = plan(&local_files, &remote, &moving(false, CompareMode::Content));
+        let [action] = plan.moves.as_slice() else {
+            panic!("one move: {:?}", plan.moves);
+        };
+        assert_eq!(
+            action.steps,
+            MoveSteps::MoveThenRename {
+                destination_folder: "/share/root/b".to_owned(),
+                intermediate: "/share/root/b/x.bin".to_owned(),
+                new_name: "y.bin".to_owned(),
+            }
+        );
+        assert_eq!(action.steps.as_str(), "move-then-rename");
+        assert_eq!(action.steps.intermediate(), Some("/share/root/b/x.bin"));
+        assert_eq!(
+            relative_steps("y.bin", "a/x.bin"),
+            RelativeSteps::MoveThenRename {
+                intermediate: "x.bin".to_owned()
+            }
+        );
+    }
+
+    /// The name a two-step move passes through is taken by another file of the plan: the file is
+    /// uploaded, named.
+    #[test]
+    fn an_intermediate_name_that_is_taken_keeps_the_upload_and_says_so() {
+        let local = local_with(&[("b/y.bin", SIZE, 3_000, 2), ("b/x.bin", 99, 3_000, 9)]);
+        let mut remote = remote(&[("a/x.bin", EntryKind::File, SIZE, 3)]);
+        served(&mut remote, "a/x.bin", 2);
+        let plan = plan(&local, &remote, &moving(false, CompareMode::Content));
+        assert!(plan.moves.is_empty());
+        assert_eq!(
+            causes(&plan),
+            [(
+                "b/y.bin",
+                Some("a/x.bin"),
+                MoveFallbackCause::IntermediateTaken
+            )]
+        );
+        assert_eq!(plan.uploads.len(), 2);
+        assert_eq!(plan.upload_bytes, SIZE + 99);
+    }
+
+    /// A move is never a deletion: `max_delete = 0` still plans it, a source a mirror run moves is
+    /// not among its deletions, and an empty source moves nothing.
+    #[test]
+    fn a_move_is_outside_the_delete_count_and_every_deletion_fuse() {
+        let mut local_tree = local(&[
+            ("old", EntryKind::Directory, 0, 0),
+            ("new/a.bin", EntryKind::File, SIZE, 3_000),
+        ]);
+        let mut remote = remote(&[
+            ("old", EntryKind::Directory, 0, 0),
+            ("old/a.bin", EntryKind::File, SIZE, 3),
+        ]);
+        fingerprint(&mut local_tree, "new/a.bin", 4);
+        served(&mut remote, "old/a.bin", 4);
+        let fused = PlanOptions {
+            max_delete: 0,
+            ..moving(true, CompareMode::Content)
+        };
+        let plan_fused = plan(&local_tree, &remote, &fused);
+        assert_eq!(plan_fused.moves.len(), 1);
+        assert_eq!(plan_fused.delete_count(), 0);
+
+        // The emptied old folder of a renamed folder is deleted under a mirror, after the move.
+        let renamed = local_with(&[("new/a.bin", SIZE, 3_000, 4)]);
+        let mirrored = plan(&renamed, &remote, &moving(true, CompareMode::Content));
+        assert_eq!(mirrored.moves.len(), 1);
+        assert_eq!(
+            mirrored
+                .post_deletes
+                .iter()
+                .map(|action| action.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+
+        // An empty source moves nothing, so the digest pass reads the strong guard of every
+        // remote-only file, and the empty-source fuse trips as before.
+        let empty = local(&[]);
+        assert!(proof(&empty, &remote, &moving(true, CompareMode::Content)).is_empty());
+        remote.entries.get_mut("old/a.bin").unwrap().content_md5 = Some(full(4));
+        let refused = build_plan(
+            &RemoteRoot::parse("/share/root").unwrap(),
+            &empty,
+            &remote,
+            &IgnoreRules::none(),
+            &moving(true, CompareMode::Content),
+        );
+        assert!(matches!(refused, Err(Error::EmptySourceDeletion)));
+    }
+
+    /// Content mode keys candidates on size alone: the time only ranks, so a NAS that does not
+    /// keep an upload's time still carries a rename. The same name ranks first.
+    #[test]
+    fn content_mode_ignores_the_time_and_ranks_the_same_name_first() {
+        let local = local_with(&[("new/a.jpg", SIZE, 9_000, 1)]);
+        let mut remote = remote(&[
+            ("x/b.jpg", EntryKind::File, SIZE, 9),
+            ("y/a.jpg", EntryKind::File, SIZE, 1),
+        ]);
+        served(&mut remote, "x/b.jpg", 1);
+        served(&mut remote, "y/a.jpg", 1);
+        let plan = plan(&local, &remote, &moving(false, CompareMode::Content));
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].from_relative, "y/a.jpg");
+    }
+
+    /// The ranking: the same name, then an agreeing time, then the same folder, then path order;
+    /// four candidates at most.
+    #[test]
+    fn ranking_prefers_the_name_then_the_time_then_the_folder_then_the_path() {
+        let local = local_with(&[("dir/u.bin", SIZE, 5_000, 1)]);
+        let remote = remote(&[
+            ("a/u.bin", EntryKind::File, SIZE, 5),
+            ("b/q.bin", EntryKind::File, SIZE, 5),
+            ("c/w.bin", EntryKind::File, SIZE, 1),
+            ("dir/r.bin", EntryKind::File, SIZE, 5),
+            ("dir/s.bin", EntryKind::File, SIZE, 1),
+            ("z/u.bin", EntryKind::File, SIZE, 1),
+            ("other-size.bin", EntryKind::File, SIZE + 1, 5),
+        ]);
+        assert_eq!(
+            ranked_for(&local, &remote),
+            ["a/u.bin", "z/u.bin", "dir/r.bin", "b/q.bin"]
+        );
+        // Without the same names, the rest of the order shows.
+        let remote = remote_without(&remote, &["a/u.bin", "z/u.bin"]);
+        assert_eq!(
+            ranked_for(&local, &remote),
+            ["dir/r.bin", "b/q.bin", "dir/s.bin", "c/w.bin"]
+        );
+    }
+
+    /// A local time with milliseconds agrees with its floor and its rounding.
+    #[test]
+    fn an_agreeing_time_is_the_floor_or_the_rounding_of_the_local_time() {
+        assert_eq!(agreeing_seconds(5_000), [5]);
+        assert_eq!(agreeing_seconds(5_700), [5, 6]);
+        assert_eq!(agreeing_seconds(5_200), [5]);
+        let local = local_with(&[("n/u.bin", SIZE, 5_700, 1)]);
+        let remote = remote(&[
+            ("a/p.bin", EntryKind::File, SIZE, 6),
+            ("b/q.bin", EntryKind::File, SIZE, 5),
+            ("c/r.bin", EntryKind::File, SIZE, 7),
+        ]);
+        assert_eq!(
+            proof(&local, &remote, &moving(false, CompareMode::Metadata)),
+            ["a/p.bin", "b/q.bin"]
+        );
+        // In path order across the two agreeing seconds.
+        assert_eq!(
+            ranked_for(&local, &remote),
+            ["a/p.bin", "b/q.bin", "c/r.bin"]
+        );
+    }
+
+    /// Metadata and size-only modes also require an agreeing time, or the moved file would be
+    /// uploaded by the next run as `mtime-differs`; the MD5 proof is still required.
+    #[test]
+    fn the_metadata_modes_require_an_agreeing_time_and_still_the_md5() {
+        for compare in [CompareMode::Metadata, CompareMode::SizeOnly] {
+            let options = moving(false, compare);
+            let local = local_with(&[("n/a.bin", SIZE, 5_000, 3)]);
+            let mut remote = remote(&[
+                ("o/a.bin", EntryKind::File, SIZE, 1),
+                ("o/b.bin", EntryKind::File, SIZE, 5),
+            ]);
+            assert_eq!(proof(&local, &remote, &options), ["o/b.bin"], "{compare:?}");
+
+            // Without its MD5 (no MD5 API), nothing moves, named.
+            let unproven = plan(&local, &remote, &options);
+            assert!(unproven.moves.is_empty());
+            assert_eq!(
+                causes(&unproven),
+                [(
+                    "n/a.bin",
+                    Some("o/b.bin"),
+                    MoveFallbackCause::Md5Unavailable
+                )]
+            );
+            assert!(unproven.skipped.is_empty(), "the candidate is not withheld");
+
+            served(&mut remote, "o/b.bin", 4);
+            let differing = plan(&local, &remote, &options);
+            assert_eq!(
+                causes(&differing),
+                [(
+                    "n/a.bin",
+                    Some("o/b.bin"),
+                    MoveFallbackCause::ContentDiffers
+                )]
+            );
+
+            // The same-name candidate with another time is never one, proven equal or not.
+            served(&mut remote, "o/b.bin", 3);
+            served(&mut remote, "o/a.bin", 3);
+            let proven = plan(&local, &remote, &options);
+            assert_eq!(proven.moves.len(), 1, "{compare:?}");
+            assert_eq!(proven.moves[0].from_relative, "o/b.bin");
+        }
+    }
+
+    /// A forced run promises an upload of every file: no move, and no proof asked for.
+    #[test]
+    fn a_forced_run_moves_nothing() {
+        let local = local_with(&[("n/a.bin", SIZE, 5_000, 3)]);
+        let mut remote = remote(&[("o/a.bin", EntryKind::File, SIZE, 5)]);
+        served(&mut remote, "o/a.bin", 3);
+        let options = moving(false, CompareMode::Force);
+        assert!(proof(&local, &remote, &options).is_empty());
+        let plan = plan(&local, &remote, &options);
+        assert!(plan.moves.is_empty());
+        assert!(plan.move_fallbacks.is_empty());
+        assert_eq!(plan.uploads.len(), 1);
+    }
+
+    /// Several candidates proven equal hold the same bytes: not an ambiguity. Each source is used
+    /// once, and a new file left without one is named.
+    #[test]
+    fn proven_candidates_are_never_an_ambiguity_and_each_is_used_once() {
+        let local = local_with(&[("n/a.bin", SIZE, 5_000, 6), ("n/b.bin", SIZE, 5_000, 6)]);
+        let mut remote = remote(&[
+            ("o/a.bin", EntryKind::File, SIZE, 5),
+            ("o/b.bin", EntryKind::File, SIZE, 5),
+        ]);
+        served(&mut remote, "o/a.bin", 6);
+        served(&mut remote, "o/b.bin", 6);
+        let both = plan(&local, &remote, &moving(false, CompareMode::Content));
+        assert_eq!(
+            both.moves
+                .iter()
+                .map(|action| (action.from_relative.as_str(), action.to_relative.as_str()))
+                .collect::<Vec<_>>(),
+            [("o/a.bin", "n/a.bin"), ("o/b.bin", "n/b.bin")]
+        );
+
+        // One source for two new files: the first in local order takes it.
+        let remote = remote_without(&remote, &["o/b.bin"]);
+        let one = plan(&local, &remote, &moving(false, CompareMode::Content));
+        assert_eq!(one.moves.len(), 1);
+        assert_eq!(one.moves[0].to_relative, "n/a.bin");
+        assert_eq!(
+            causes(&one),
+            [(
+                "n/b.bin",
+                Some("o/a.bin"),
+                MoveFallbackCause::CandidateTaken
+            )]
+        );
+        assert_eq!(
+            planned_move_sources(
+                &local,
+                &remote,
+                &IgnoreRules::none(),
+                moving(false, CompareMode::Content).moves()
+            ),
+            BTreeSet::from(["o/a.bin".to_owned()])
+        );
+    }
+
+    /// The proof budget goes to every file's best candidate first, and a file whose candidates it
+    /// left out is named.
+    #[test]
+    fn the_proof_budget_serves_best_candidates_first_and_names_what_it_left_out() {
+        let files = MOVE_PROOF_MD5_BUDGET + 1;
+        let local_entries = (0..files)
+            .map(|index| (format!("n/{index:05}.bin"), 100 + index as u64))
+            .collect::<Vec<_>>();
+        let remote_entries = (0..files)
+            .map(|index| (format!("o/{index:05}.bin"), 100 + index as u64))
+            .collect::<Vec<_>>();
+        let mut local = local(
+            &local_entries
+                .iter()
+                .map(|(relative, size)| (relative.as_str(), EntryKind::File, *size, 5_000))
+                .collect::<Vec<_>>(),
+        );
+        let mut remote = remote(
+            &remote_entries
+                .iter()
+                .map(|(relative, size)| (relative.as_str(), EntryKind::File, *size, 5))
+                .collect::<Vec<_>>(),
+        );
+        let options = moving(false, CompareMode::Content);
+        let selected = proof(&local, &remote, &options);
+        assert_eq!(selected.len(), MOVE_PROOF_MD5_BUDGET);
+        assert!(!selected.contains(&format!("o/{:05}.bin", files - 1)));
+        for entry in local.entries.values_mut() {
+            entry.content_md5 = Some(full(1));
+        }
+        for entry in remote.entries.values_mut() {
+            entry.content_md5 = Some(md5(1));
+        }
+        let budgeted = plan(&local, &remote, &options);
+        assert_eq!(budgeted.moves.len(), MOVE_PROOF_MD5_BUDGET);
+        let last = format!("n/{:05}.bin", files - 1);
+        assert_eq!(
+            causes(&budgeted),
+            [(last.as_str(), None, MoveFallbackCause::ProofBudget)]
+        );
+    }
+
+    /// Without Rename nothing moves; without CopyMove only a move within a folder does. Either way
+    /// the new file is named, and no MD5 is asked for a move that could not be made.
+    #[test]
+    fn a_move_this_dsm_cannot_make_is_named_rename_unsupported() {
+        let local = local_with(&[("n/a.bin", SIZE, 5_000, 3), ("o/b.bin", SIZE, 5_000, 3)]);
+        let mut remote = remote(&[("o/a.bin", EntryKind::File, SIZE, 5)]);
+        served(&mut remote, "o/a.bin", 3);
+        let no_rename = PlanOptions {
+            server_rename: false,
+            ..moving(false, CompareMode::Content)
+        };
+        assert!(proof(&local, &remote, &no_rename).is_empty());
+        let unsupported = plan(&local, &remote, &no_rename);
+        assert!(unsupported.moves.is_empty());
+        assert_eq!(
+            causes(&unsupported),
+            [
+                ("n/a.bin", None, MoveFallbackCause::RenameUnsupported),
+                ("o/b.bin", None, MoveFallbackCause::RenameUnsupported),
+            ]
+        );
+
+        let no_copy_move = PlanOptions {
+            server_copy: false,
+            ..moving(false, CompareMode::Content)
+        };
+        assert_eq!(proof(&local, &remote, &no_copy_move), ["o/a.bin"]);
+        let within = plan(&local, &remote, &no_copy_move);
+        assert_eq!(within.moves.len(), 1);
+        assert_eq!(within.moves[0].to_relative, "o/b.bin");
+        assert_eq!(
+            causes(&within),
+            [("n/a.bin", None, MoveFallbackCause::RenameUnsupported)]
+        );
+    }
+
+    /// A source is remote-only and nothing the plan must leave alone; an empty file is never a
+    /// candidate on either side.
+    #[test]
+    fn a_source_is_never_empty_protected_dsm_managed_beneath_a_local_file_or_out_of_scope() {
+        let options = moving(false, CompareMode::Content);
+        let local_files = local_with(&[("n/a.bin", SIZE, 5_000, 3)]);
+
+        let empty = local(&[("n/e.bin", EntryKind::File, 0, 5_000)]);
+        let empties = remote(&[("o/e.bin", EntryKind::File, 0, 5)]);
+        assert!(proof(&empty, &empties, &options).is_empty());
+
+        for relative in ["o/@eaDir/a.bin", "@eaDir/a.bin"] {
+            let managed = remote(&[(relative, EntryKind::File, SIZE, 5)]);
+            assert!(
+                proof(&local_files, &managed, &options).is_empty(),
+                "{relative}"
+            );
+        }
+
+        let excluded = IgnoreRules::build(&std::env::temp_dir(), &["old/".to_owned()]).unwrap();
+        let remote_old = remote(&[("old/a.bin", EntryKind::File, SIZE, 5)]);
+        assert!(
+            select_move_proof_digests(&local_files, &remote_old, &excluded, options.moves())
+                .remote
+                .is_empty()
+        );
+
+        let mut beneath = local_with(&[("n/a.bin", SIZE, 5_000, 3)]);
+        beneath
+            .entries
+            .extend(local(&[("blocker", EntryKind::File, 1, 1)]).entries);
+        let remote_beneath = remote(&[("blocker/a.bin", EntryKind::File, SIZE, 5)]);
+        assert!(proof(&beneath, &remote_beneath, &options).is_empty());
+
+        let scoped = PlanOptions {
+            scope: Scope::from_parts(&[], &["n".to_owned()]).unwrap(),
+            ..options.clone()
+        };
+        assert!(proof(&local_files, &remote_old, &scoped).is_empty());
+        assert_eq!(proof(&local_files, &remote_old, &options), ["old/a.bin"]);
+
+        // A new file the run withheld is no candidate either.
+        let mut withheld = local_with(&[("n/a.bin", SIZE, 5_000, 3)]);
+        withheld.withhold(
+            "n/a.bin",
+            SkipReason::Deferred {
+                detail: "source-changed: test".to_owned(),
+            },
+        );
+        assert!(proof(&withheld, &remote_old, &options).is_empty());
+    }
+
+    /// A mirror plan that finds a remote-only file with only the server-side MD5, read to prove a
+    /// move that was not made, keeps it and its folder for the next mirror run, named, instead of
+    /// failing for a guard that was deliberately not downloaded.
+    #[test]
+    fn a_move_source_the_plan_does_not_move_is_kept_with_its_folder_for_the_next_mirror_run() {
+        let local = local_with(&[("keep.bin", 3, 5_000, 1)]);
+        let mut remote = remote(&[
+            ("keep.bin", EntryKind::File, 3, 5),
+            ("old", EntryKind::Directory, 0, 0),
+            ("old/a.bin", EntryKind::File, SIZE, 5),
+            ("gone.bin", EntryKind::File, 4, 5),
+        ]);
+        served(&mut remote, "keep.bin", 1);
+        served(&mut remote, "old/a.bin", 2);
+        remote.entries.get_mut("gone.bin").unwrap().content_md5 = Some(full(8));
+        let kept = plan(&local, &remote, &moving(true, CompareMode::Content));
+        assert_eq!(
+            kept.move_sources_kept,
+            [KeptMoveSource {
+                relative: "old/a.bin".to_owned(),
+                remote_path: "/share/root/old/a.bin".to_owned(),
+            }]
+        );
+        assert_eq!(
+            kept.post_deletes
+                .iter()
+                .map(|action| action.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["gone.bin"],
+            "the folder holding the kept source is kept with it"
+        );
+
+        // A source with no digest at all is still a defect the plan fails closed on.
+        remote.entries.get_mut("old/a.bin").unwrap().content_md5 = None;
+        assert!(
+            build_plan(
+                &RemoteRoot::parse("/share/root").unwrap(),
+                &local,
+                &remote,
+                &IgnoreRules::none(),
+                &moving(true, CompareMode::Content),
+            )
+            .is_err()
+        );
+    }
+
+    /// A move into a folder whose case-only rename is still to come names the folder by the
+    /// spelling the NAS has, and the folder rename is still planned.
+    #[test]
+    fn a_move_under_a_case_renamed_folder_uses_its_nas_spelling() {
+        let mut local = local(&[
+            ("photos", EntryKind::Directory, 0, 0),
+            ("photos/new.jpg", EntryKind::File, SIZE, 5_000),
+        ]);
+        fingerprint(&mut local, "photos/new.jpg", 5);
+        let mut remote = remote(&[
+            ("Photos", EntryKind::Directory, 0, 0),
+            ("Photos/old.jpg", EntryKind::File, SIZE, 5),
+        ]);
+        served(&mut remote, "Photos/old.jpg", 5);
+        let plan = plan(&local, &remote, &moving(true, CompareMode::Content));
+        let [action] = plan.moves.as_slice() else {
+            panic!("one move: {:?}", plan.moves);
+        };
+        assert_eq!(action.to_remote_path, "/share/root/Photos/new.jpg");
+        assert_eq!(action.from_local_relative, "photos/old.jpg");
+        assert_eq!(
+            action.steps,
+            MoveSteps::Rename {
+                new_name: "new.jpg".to_owned()
+            }
+        );
+        assert_eq!(plan.renames.len(), 1);
+        assert!(plan.post_deletes.is_empty());
+    }
+
+    /// A renamed folder of many equal-sized files plans in time linear in its size, its moves
+    /// bounded by the proof budget.
+    #[test]
+    fn planning_a_large_renamed_folder_as_moves_is_not_quadratic() {
+        fn renamed(count: usize) -> (LocalInventory, RemoteInventory) {
+            let mut local_inventory = local(&[("new", EntryKind::Directory, 0, 0)]);
+            let mut remote_inventory = remote(&[]);
+            for index in 0..count {
+                let mut digest = [0_u8; 16];
+                digest[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                let relative = format!("new/photo-{index:07}.jpg");
+                local_inventory.entries.insert(
+                    relative.clone(),
+                    LocalEntry {
+                        relative: relative.clone(),
+                        full_path: PathBuf::from(&relative),
+                        kind: EntryKind::File,
+                        size: SIZE,
+                        mtime_ms: 1_700_000_000_000,
+                        identity: Default::default(),
+                        times: Default::default(),
+                        content_md5: Some(ContentMd5::from_digests(digest, 0, [0; 32])),
+                    },
+                );
+                let relative = format!("old/photo-{index:07}.jpg");
+                remote_inventory.entries.insert(
+                    relative.clone(),
+                    RemoteEntry {
+                        relative: relative.clone(),
+                        remote_path: format!("/share/root/{relative}"),
+                        kind: EntryKind::File,
+                        size: SIZE,
+                        mtime_seconds: 1_700_000_000,
+                        ctime_seconds: None,
+                        crtime_seconds: None,
+                        digest_nas_time: None,
+                        mount_point_type: None,
+                        content_md5: Some(ContentMd5::from_bytes(digest)),
+                    },
+                );
+            }
+            (local_inventory, remote_inventory)
+        }
+        let options = moving(false, CompareMode::Content);
+        let mut timings = Vec::new();
+        for count in [4_000, 16_000] {
+            let (local_inventory, remote_inventory) = renamed(count);
+            let started = std::time::Instant::now();
+            let plan = plan(&local_inventory, &remote_inventory, &options);
+            timings.push(started.elapsed().as_secs_f64());
+            assert_eq!(plan.moves.len(), count.min(MOVE_PROOF_MD5_BUDGET));
+            assert_eq!(
+                plan.move_fallbacks.len(),
+                count.saturating_sub(MOVE_PROOF_MD5_BUDGET)
+            );
+        }
+        let ratio = timings[1] / timings[0].max(1e-6);
+        assert!(
+            ratio < 10.0,
+            "4x the entries took {ratio:.1}x as long: {timings:?}"
+        );
+    }
+
+    #[test]
+    fn every_fallback_cause_has_a_stable_distinct_name() {
+        let names = MoveFallbackCause::ALL
+            .iter()
+            .map(|cause| cause.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names.len(), MoveFallbackCause::ALL.len());
+        for cause in MoveFallbackCause::ALL {
+            assert_eq!(cause.to_string(), cause.as_str());
+            assert!(!cause.describe().is_empty());
+        }
     }
 }

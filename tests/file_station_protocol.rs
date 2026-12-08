@@ -696,6 +696,8 @@ fn a_transient_502_on_post_upload_verification_is_retried() {
     assert_eq!(server.pending_faults(), 0);
 }
 
+/// The cross-parent rename is a move now: one 502 on the `getinfo` that checks both of its ends
+/// after the CopyMove task is retried, like any read.
 #[test]
 fn a_transient_502_on_post_copy_verification_is_retried() {
     let directory = TestDir::new("p2-copy");

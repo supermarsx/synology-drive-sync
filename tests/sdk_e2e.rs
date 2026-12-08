@@ -624,7 +624,7 @@ fn a_run_failing_mid_execution_reports_what_it_completed() {
     assert_eq!(completed.uploaded(), 0);
 }
 
-/// ADV-R-4: a planned server-side copy DSM refuses to start is uploaded instead, and counted.
+/// ADV-R-4: a planned move DSM refuses to start is uploaded instead, and counted.
 #[test]
 fn a_copy_fallback_is_counted_in_the_sdk_outcome() {
     let server = MockFileStation::start();
@@ -655,7 +655,9 @@ fn a_copy_fallback_is_counted_in_the_sdk_outcome() {
     let outcome = run_applying(&request).expect("SDK run succeeds");
 
     let execution = outcome.execution().expect("executed");
-    assert_eq!(execution.copy_fallbacks(), 1, "{execution:?}");
+    assert_eq!(execution.move_fallbacks(), 1, "{execution:?}");
+    assert_eq!(execution.moved(), 0, "{execution:?}");
+    assert_eq!(execution.copy_fallbacks(), 0, "{execution:?}");
     assert_eq!(
         server.file_contents("/team/sdk/new/item.bin"),
         Some(copy_payload(b"copy-me-on-nas"))

@@ -570,11 +570,18 @@ impl SyncRequestBuilder {
 }
 
 /// Ordered operation kinds in an immutable plan view.
+///
+/// Non-exhaustive: a later release may carry a change of a new kind, and a `match` must not stop
+/// compiling when it does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum PlanOperation {
     DeleteTypeConflict,
     CreateDirectory,
+    /// A local rename or move carried on the NAS (File Station Rename or CopyMove) instead of an
+    /// upload, proven by the NAS file's server-side MD5. `source` is the NAS file moved.
+    MoveRemoteContent,
     CopyRemoteContent,
     Upload,
     DeleteRemoteExtra,
@@ -626,9 +633,37 @@ pub struct PlanSummary {
     protected_entries: usize,
     upload_bytes: u64,
     renames: usize,
+    moves: usize,
+    move_fallbacks: Vec<MoveFallbackPath>,
     skipped: Vec<SkippedPath>,
     /// See [`Self::link_guard_unchecked`].
     link_guard_unchecked: usize,
+}
+
+/// A new local file the plan uploads although a NAS file could have been moved to it, and why.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MoveFallbackPath {
+    relative: String,
+    from_relative: Option<String>,
+    cause: &'static str,
+}
+
+impl MoveFallbackPath {
+    /// The new local file, uploaded instead.
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+
+    /// The best-ranked NAS file the move would have carried, when one was asked about.
+    pub fn from_relative(&self) -> Option<&str> {
+        self.from_relative.as_deref()
+    }
+
+    /// Stable tag: `content-differs`, `md5-unavailable`, `move-proof-budget`,
+    /// `rename-unsupported`, `intermediate-taken`, `candidate-taken` or `comma-ambiguous`.
+    pub fn cause(&self) -> &'static str {
+        self.cause
+    }
 }
 
 /// A path the plan neither carries nor deletes, and why.
@@ -709,6 +744,17 @@ impl PlanSummary {
         self.renames
     }
 
+    /// Local renames and moves this plan carries on the NAS instead of uploading. Each is also in
+    /// [`Self::changes`], as [`PlanOperation::MoveRemoteContent`].
+    pub fn moves(&self) -> usize {
+        self.moves
+    }
+
+    /// New local files with a move candidate that this plan uploads instead, each with its cause.
+    pub fn move_fallbacks(&self) -> &[MoveFallbackPath] {
+        &self.move_fallbacks
+    }
+
     /// How many NAS folders this run listed without a real path to check their entries against,
     /// so links inside them could not be detected: a NAS link there is synced and deleted
     /// through like a folder (G-11). Zero means the link guard ran everywhere it was needed. A
@@ -764,8 +810,12 @@ pub enum DeleteKept {
 }
 
 /// One mutation exposed without internal plan types.
+///
+/// Non-exhaustive: a later release may report a mutation of a new kind, and a `match` must not
+/// stop compiling when it does.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum MutationEvent {
     TypeConflictDeleted {
         remote_path: String,
@@ -812,6 +862,25 @@ pub enum MutationEvent {
     Renamed {
         from_remote_path: String,
         to_remote_path: String,
+    },
+    /// A local rename or move carried on the NAS instead of an upload: nothing crossed the wire.
+    Moved {
+        from_remote_path: String,
+        to_remote_path: String,
+    },
+    /// A planned move uploaded instead, before any bytes moved, and why (`cause`: `old-name-back`,
+    /// `source-changed`, `move-failed` or `comma-ambiguous`).
+    MoveFallbackUploaded {
+        relative: String,
+        from_relative: String,
+        cause: &'static str,
+        bytes: u64,
+    },
+    /// The source of a move that fell back, kept by a mirror run instead of deleted: the next
+    /// mirror run deletes it under its usual guard.
+    MoveSourceKept {
+        relative: String,
+        remote_path: String,
     },
 }
 
@@ -1032,6 +1101,9 @@ pub struct ExecutionSummary {
     deletes_skipped: usize,
     kept_deletes_uploaded: usize,
     renamed: usize,
+    moved: usize,
+    move_fallbacks: usize,
+    move_sources_kept: usize,
 }
 
 impl ExecutionSummary {
@@ -1051,6 +1123,9 @@ impl ExecutionSummary {
             deletes_skipped: report.deletes_skipped,
             kept_deletes_uploaded: report.kept_deletes_uploaded,
             renamed: report.renamed,
+            moved: report.moved,
+            move_fallbacks: report.move_fallbacks.len(),
+            move_sources_kept: report.move_sources_kept.len(),
         }
     }
 }
@@ -1101,6 +1176,23 @@ impl ExecutionSummary {
     /// Case-only renames carried out on the NAS.
     pub fn renamed(self) -> usize {
         self.renamed
+    }
+
+    /// Local renames and moves carried on the NAS instead of uploaded.
+    pub fn moved(self) -> usize {
+        self.moved
+    }
+
+    /// Planned moves uploaded instead (also in `uploaded`), each named by a
+    /// [`MutationEvent::MoveFallbackUploaded`].
+    pub fn move_fallbacks(self) -> usize {
+        self.move_fallbacks
+    }
+
+    /// Sources of moves that fell back, kept by a mirror run for its next run, each named by a
+    /// [`MutationEvent::MoveSourceKept`].
+    pub fn move_sources_kept(self) -> usize {
+        self.move_sources_kept
     }
 }
 
@@ -1359,6 +1451,7 @@ impl Engine {
         })
         .map_err(SdkError::from_core)?;
         let server_copy = client.supports_server_copy();
+        let server_rename = client.supports_rename();
         if request.deletion.enabled {
             client.require_delete_api().map_err(SdkError::from_core)?;
         }
@@ -1467,6 +1560,7 @@ impl Engine {
                 max_delete: request.deletion.max_delete,
                 compare: request.comparison.into(),
                 server_copy,
+                server_rename,
                 // The SDK always plans the whole tree; scoping is a command-line concern.
                 scope: plan::Scope::root(),
             };
@@ -1481,17 +1575,23 @@ impl Engine {
                     },
                 )?;
             }
-            let mut deferred = sync::populate_plan_digests_with_listings(
+            let mut deferred = sync::populate_plan_digests_evidenced(
                 &client,
                 &mut local,
                 &mut remote,
                 &rules,
-                options.compare,
-                server_copy,
-                options.delete,
-                &incomplete_directories,
+                sync::DigestSelection {
+                    compare: options.compare,
+                    server_copy,
+                    server_rename,
+                    delete: options.delete,
+                    incomplete: &incomplete_directories,
+                    scope: &options.scope,
+                },
+                None,
                 cancellation,
             )
+            .map(|(deferred, _)| deferred)
             .map_err(SdkError::from_core)?;
             merge_deferred(&mut deferred, vanished);
             if content {
@@ -1909,8 +2009,10 @@ fn reconciliation_plan(
         sync::DigestSelection {
             compare: run_options.compare,
             server_copy: run_options.server_copy,
+            server_rename: run_options.server_rename,
             delete: run_options.delete,
             incomplete: &scanned.incomplete_directories,
+            scope: &run_options.scope,
         },
         Some(&mut carry),
         cancellation,
@@ -1980,6 +2082,13 @@ fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
         bytes: 0,
         reason: action.reason.as_str().to_owned(),
     }));
+    changes.extend(plan.moves.iter().map(|action| PlannedChange {
+        operation: PlanOperation::MoveRemoteContent,
+        remote_path: action.to_remote_path.clone(),
+        source: Some(action.from_remote_path.clone()),
+        bytes: 0,
+        reason: action.steps.as_str().to_owned(),
+    }));
     changes.extend(plan.copies.iter().map(|action| PlannedChange {
         operation: PlanOperation::CopyRemoteContent,
         remote_path: action.to_remote_path.clone(),
@@ -2020,6 +2129,16 @@ fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
         protected_entries: plan.protected_entries,
         upload_bytes: plan.upload_bytes,
         renames: plan.renames.len(),
+        moves: plan.moves.len(),
+        move_fallbacks: plan
+            .move_fallbacks
+            .iter()
+            .map(|fallback| MoveFallbackPath {
+                relative: fallback.relative.clone(),
+                from_relative: fallback.from_relative.clone(),
+                cause: fallback.cause.as_str(),
+            })
+            .collect(),
         skipped: plan
             .skipped
             .iter()
@@ -2036,6 +2155,7 @@ fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
 fn operation_count(plan: &SyncPlan) -> usize {
     plan.pre_deletes.len()
         + plan.creates.len()
+        + plan.moves.len()
         + plan.copies.len()
         + plan.uploads.len()
         + plan.post_deletes.len()
@@ -2091,6 +2211,31 @@ fn mutation_event(event: ExecutionEvent) -> MutationEvent {
         } => MutationEvent::Renamed {
             from_remote_path,
             to_remote_path,
+        },
+        ExecutionEvent::Moved {
+            from_remote_path,
+            to_remote_path,
+        } => MutationEvent::Moved {
+            from_remote_path,
+            to_remote_path,
+        },
+        ExecutionEvent::MoveFallbackUploaded {
+            relative,
+            from_relative,
+            cause,
+            bytes,
+        } => MutationEvent::MoveFallbackUploaded {
+            relative,
+            from_relative,
+            cause: cause.as_str(),
+            bytes,
+        },
+        ExecutionEvent::MoveSourceKept {
+            relative,
+            remote_path,
+        } => MutationEvent::MoveSourceKept {
+            relative,
+            remote_path,
         },
     }
 }

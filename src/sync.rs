@@ -74,6 +74,22 @@ trait SyncOperations: Clone + Send + Sync {
         action: &crate::plan::CopyAction,
         cancellation: &CancellationToken,
     ) -> Result<()>;
+    /// Move a file into another folder, keeping its name: CopyMove with `remove_src`.
+    fn move_file(
+        &self,
+        root: &RemoteRoot,
+        source_path: &str,
+        destination_folder: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<()>;
+    /// What occupies each path, in order. The default asks one path at a time; the real client
+    /// asks them in one multi-path `getinfo`.
+    fn remote_path_states(&self, remote_paths: &[String]) -> Result<Vec<RemotePathState>> {
+        remote_paths
+            .iter()
+            .map(|remote_path| self.remote_path_state(remote_path))
+            .collect()
+    }
     fn verify_remote_snapshot_batch(
         &self,
         root: &RemoteRoot,
@@ -184,6 +200,20 @@ impl SyncOperations for ApiClient {
             action.content_md5,
             cancellation,
         )
+    }
+
+    fn move_file(
+        &self,
+        root: &RemoteRoot,
+        source_path: &str,
+        destination_folder: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        ApiClient::move_file(self, root, source_path, destination_folder, cancellation)
+    }
+
+    fn remote_path_states(&self, remote_paths: &[String]) -> Result<Vec<RemotePathState>> {
+        ApiClient::remote_path_states(self, remote_paths)
     }
 
     fn verify_remote_snapshot_batch(
@@ -1544,6 +1574,27 @@ pub enum ExecutionEvent {
         from_remote_path: String,
         to_remote_path: String,
     },
+    /// A local rename or move carried on the NAS by File Station Rename or CopyMove, instead of
+    /// an upload: nothing crossed the wire.
+    Moved {
+        from_remote_path: String,
+        to_remote_path: String,
+    },
+    /// A planned move that did not happen before any bytes moved, uploaded instead in the same
+    /// run, and why. Observed like any upload.
+    MoveFallbackUploaded {
+        relative: String,
+        from_relative: String,
+        cause: crate::plan::MoveFallbackCause,
+        bytes: u64,
+    },
+    /// The source of a move that fell back to an upload, kept by a mirror run instead of deleted:
+    /// the next mirror run deletes it under its usual guard
+    /// ([`crate::plan::MOVE_SOURCE_KEPT_CAUSE`]).
+    MoveSourceKept {
+        relative: String,
+        remote_path: String,
+    },
 }
 
 impl std::fmt::Display for ExecutionEvent {
@@ -1601,6 +1652,29 @@ impl std::fmt::Display for ExecutionEvent {
                 from_remote_path,
                 to_remote_path,
             } => write!(formatter, "renamed: {from_remote_path} -> {to_remote_path}"),
+            Self::Moved {
+                from_remote_path,
+                to_remote_path,
+            } => write!(
+                formatter,
+                "moved on the NAS: {from_remote_path} -> {to_remote_path}"
+            ),
+            Self::MoveFallbackUploaded {
+                relative,
+                from_relative,
+                cause,
+                ..
+            } => write!(
+                formatter,
+                "move from {from_relative} not carried ({cause}: {}); uploaded: {relative}",
+                cause.describe()
+            ),
+            Self::MoveSourceKept { remote_path, .. } => write!(
+                formatter,
+                "kept the source of a move that fell back to an upload ({}); the next mirror run \
+                 deletes it: {remote_path}",
+                crate::plan::MOVE_SOURCE_KEPT_CAUSE
+            ),
         }
     }
 }
@@ -1631,6 +1705,13 @@ pub struct ExecutionReport {
     pub copy_fallbacks: usize,
     /// Case-only renames carried out with File Station Rename.
     pub renamed: usize,
+    /// Local renames and moves carried on the NAS, instead of uploaded.
+    pub moved: usize,
+    /// Planned moves uploaded instead, each with its cause and named by an
+    /// [`ExecutionEvent::MoveFallbackUploaded`]. Counted in `uploaded` too.
+    pub move_fallbacks: Vec<crate::plan::MoveFallback>,
+    /// The sources of moves that fell back, kept by a mirror run for its next run, by relative.
+    pub move_sources_kept: Vec<String>,
 }
 
 impl ExecutionReport {
@@ -1947,7 +2028,7 @@ fn execute_with_observer<O: SyncOperations>(
     // offers it or the profile opts into direct deposit. Never a silent fall back to direct.
     if let Some(context) = options.deposit.context()
         && !client.supports_rename()
-        && (!plan.uploads.is_empty() || !plan.copies.is_empty())
+        && (!plan.uploads.is_empty() || !plan.copies.is_empty() || !plan.moves.is_empty())
     {
         context.issue(crate::deposit::DepositIssue::warning(
             "deposit-not-atomic-unavailable",
@@ -1974,6 +2055,14 @@ fn execute_with_observer<O: SyncOperations>(
         }
     }
     for action in &plan.copies {
+        cancellation.check()?;
+        if let Err(error) = client.preflight_upload_readable(&action.local) {
+            completed.defer_local(&mut deferrals, &action.to_relative, error, &mut report)?;
+        }
+    }
+    // A move needs its new file only if it falls back, but a new file that cannot be opened is
+    // not the file the plan proved: nothing is moved to its name.
+    for action in &plan.moves {
         cancellation.check()?;
         if let Err(error) = client.preflight_upload_readable(&action.local) {
             completed.defer_local(&mut deferrals, &action.to_relative, error, &mut report)?;
@@ -2033,6 +2122,11 @@ fn execute_with_observer<O: SyncOperations>(
         .iter()
         .map(|action| deferrals.covering(&action.relative).is_none())
         .collect();
+    let mut open_moves: Vec<bool> = plan
+        .moves
+        .iter()
+        .map(|action| deferrals.covering(&action.to_relative).is_none())
+        .collect();
     let mut open_copies: Vec<bool> = plan
         .copies
         .iter()
@@ -2044,7 +2138,7 @@ fn execute_with_observer<O: SyncOperations>(
         .map(|action| deferrals.covering(&action.local.relative).is_none())
         .collect();
     let mut breaker = RefusalBreaker::new(
-        [&open_creates, &open_copies, &open_uploads]
+        [&open_creates, &open_moves, &open_copies, &open_uploads]
             .iter()
             .map(|open| open.iter().filter(|open| **open).count())
             .sum(),
@@ -2090,6 +2184,12 @@ fn execute_with_observer<O: SyncOperations>(
     // sent: a refusal of every new folder trips here, with nothing transferred.
     exclude_covered(
         &mut breaker,
+        &mut open_moves,
+        plan.moves.iter().map(|action| action.to_relative.as_str()),
+        &deferrals,
+    );
+    exclude_covered(
+        &mut breaker,
         &mut open_copies,
         plan.copies.iter().map(|action| action.to_relative.as_str()),
         &deferrals,
@@ -2103,6 +2203,22 @@ fn execute_with_observer<O: SyncOperations>(
         &deferrals,
     );
     breaker.check()?;
+
+    // Moves before copies and uploads: each one carries a file the plan would otherwise upload.
+    let not_moved = execute_moves(
+        client,
+        root,
+        plan,
+        &options.deposit,
+        &declared,
+        &observer_factory,
+        &cancellation,
+        &open_moves,
+        &mut breaker,
+        completed,
+        &mut deferrals,
+        &mut report,
+    )?;
 
     let copies = plan
         .copies
@@ -2630,7 +2746,15 @@ fn execute_with_observer<O: SyncOperations>(
     // Relatives whose deletion was kept, for whatever reason. `sort_plan` orders post-deletes
     // deepest-first, so every descendant is decided before the directory that holds it and this
     // set is complete by the time an ancestor is considered.
-    let mut kept_relatives: BTreeSet<String> = BTreeSet::new();
+    //
+    // A move source still on the NAS (a move that fell back, was deferred or was kept at planning)
+    // is kept, so a folder above it is kept as holding it, never refused as non-empty.
+    let mut kept_relatives: BTreeSet<String> = not_moved;
+    kept_relatives.extend(
+        plan.move_sources_kept
+            .iter()
+            .map(|source| source.relative.clone()),
+    );
     // The subset kept because the local file is back, which this run then uploads: the deletion's
     // relative, and the local spelling it was found at.
     let mut reappeared: BTreeMap<String, String> = BTreeMap::new();
@@ -2968,6 +3092,7 @@ fn defer_whole_plan(
         .iter()
         .map(|action| action.local.relative.as_str())
         .chain(plan.copies.iter().map(|action| action.to_relative.as_str()))
+        .chain(plan.moves.iter().map(|action| action.to_relative.as_str()))
         .chain(plan.creates.iter().map(|action| action.relative.as_str()))
         .chain(
             plan.pre_deletes
@@ -3079,6 +3204,463 @@ fn execute_renames<O: SyncOperations>(
     Ok(())
 }
 
+/// What became of one planned move before any fallback.
+enum MoveOutcome {
+    Moved,
+    /// Nothing moved: the file is uploaded instead, in this run.
+    FellBack(crate::plan::MoveFallbackCause),
+    /// Left for the next run, by name; `Some` refusal when DSM refused the path.
+    Deferred(DeferReason, String, Option<Refusal>),
+}
+
+/// What a CopyMove left, judged from its two ends.
+enum Landing {
+    /// The file is at its destination with the expected size, and gone from its source. `true`
+    /// when DSM kept the source's modification time.
+    Landed(bool),
+    NotLanded(String),
+}
+
+/// Carry the plan's moves, one at a time, after folder creates and before copies and uploads.
+///
+/// A move that did not happen before any bytes moved is uploaded instead, in this run, and named
+/// with its cause. Returns the sources it did not move: they are still on the NAS, so a deletion of
+/// a folder above one is kept rather than refused.
+#[allow(clippy::too_many_arguments)]
+fn execute_moves<O: SyncOperations>(
+    client: &O,
+    root: &RemoteRoot,
+    plan: &SyncPlan,
+    deposit: &Deposit,
+    declared: &DeclaredDeposits,
+    observer_factory: &UploadObserverFactory,
+    cancellation: &CancellationToken,
+    open: &[bool],
+    breaker: &mut RefusalBreaker,
+    completed: &mut ExecutionReport,
+    deferrals: &mut DeferralIndex,
+    report: &mut impl FnMut(ExecutionEvent),
+) -> Result<BTreeSet<String>> {
+    let mut not_moved = BTreeSet::new();
+    for (action, open) in plan.moves.iter().zip(open) {
+        cancellation.check()?;
+        if !open {
+            not_moved.insert(action.from_relative.clone());
+            continue;
+        }
+        // Beneath a folder DSM refused a moment ago.
+        if deferrals.covering(&action.to_relative).is_some() {
+            not_moved.insert(action.from_relative.clone());
+            breaker.excluded();
+            breaker.check()?;
+            continue;
+        }
+        match carry_move(client, root, plan, action, cancellation, completed)? {
+            MoveOutcome::Moved => {
+                breaker.accepted();
+                completed.moved += 1;
+                cancellation.tick();
+                report(ExecutionEvent::Moved {
+                    from_remote_path: action.from_remote_path.clone(),
+                    to_remote_path: action.to_remote_path.clone(),
+                });
+            }
+            MoveOutcome::Deferred(reason, detail, refusal) => {
+                not_moved.insert(action.from_relative.clone());
+                breaker.settled_as(refusal, &action.to_relative);
+                completed.defer(deferrals, &action.to_relative, reason, detail, report);
+                breaker.check()?;
+            }
+            MoveOutcome::FellBack(cause) => {
+                not_moved.insert(action.from_relative.clone());
+                upload_move_fallback(
+                    client,
+                    root,
+                    deposit,
+                    declared,
+                    observer_factory,
+                    cancellation,
+                    action,
+                    cause,
+                    breaker,
+                    completed,
+                    deferrals,
+                    report,
+                )?;
+            }
+        }
+    }
+    Ok(not_moved)
+}
+
+/// One move: its preconditions, then its File Station steps and their post-conditions.
+///
+/// No bytes cross the wire and none are read back: the plan proved the content by File Station's
+/// MD5 against the new file's live fingerprint, and the preconditions prove the source is still the
+/// file it proved. A transport, session or cancellation failure fails the run, as for a case-only
+/// rename; the next run re-plans from what the NAS then holds.
+fn carry_move<O: SyncOperations>(
+    client: &O,
+    root: &RemoteRoot,
+    plan: &SyncPlan,
+    action: &crate::plan::MoveAction,
+    cancellation: &CancellationToken,
+    completed: &mut ExecutionReport,
+) -> Result<MoveOutcome> {
+    use crate::plan::{MoveFallbackCause, MoveSteps};
+    // A file back at its old name locally is not moved away from it: the move would take the
+    // NAS copy of a file that exists again.
+    match local_presence(&plan.source_root, &action.from_local_relative) {
+        Ok(LocalPresence::Absent | LocalPresence::Unrepresentable) => {}
+        Ok(LocalPresence::Present { .. } | LocalPresence::Ambiguous { .. }) => {
+            return Ok(MoveOutcome::FellBack(MoveFallbackCause::OldNameBack));
+        }
+        // Absence was not established, so nothing is moved and nothing is uploaded on a guess.
+        Err(error) => {
+            return Ok(MoveOutcome::Deferred(
+                DeferReason::SourceUnreadable,
+                format!(
+                    "whether {:?} is back locally could not be read ({error}); {:?} was not moved \
+                     to it",
+                    action.from_local_relative, action.from_remote_path
+                ),
+                None,
+            ));
+        }
+    }
+    // The source is still the file the plan proved.
+    match client.verify_remote_metadata_snapshot(
+        &action.from_remote_path,
+        &action.source_snapshot,
+        cancellation,
+    ) {
+        Ok(()) => {}
+        Err(Error::RemoteSnapshotChanged(_)) => {
+            return Ok(MoveOutcome::FellBack(MoveFallbackCause::SourceChanged));
+        }
+        Err(error) => return Err(error),
+    }
+    // Nothing is at the destination, nor where a two-step move passes through: someone wrote
+    // there since the plan, and nothing is moved or uploaded over it.
+    let mut destinations = vec![action.to_remote_path.clone()];
+    if let Some(intermediate) = action.steps.intermediate() {
+        destinations.push(intermediate.to_owned());
+    }
+    let states = client.remote_path_states(&destinations)?;
+    if let Some((taken, _)) = destinations
+        .iter()
+        .zip(&states)
+        .find(|(_, state)| !matches!(state, RemotePathState::Absent))
+    {
+        return Ok(MoveOutcome::Deferred(
+            DeferReason::RemoteChanged,
+            format!(
+                "{taken} holds an entry the plan did not see; {} was not moved there and nothing \
+                 was uploaded over it",
+                action.from_remote_path
+            ),
+            None,
+        ));
+    }
+    match &action.steps {
+        MoveSteps::Rename { new_name } => rename_outcome(
+            action,
+            &action.from_remote_path,
+            true,
+            client.rename_reporting(root, &action.from_remote_path, new_name),
+            completed,
+        ),
+        MoveSteps::Move { destination_folder } => {
+            if let Err(error) = client.move_file(
+                root,
+                &action.from_remote_path,
+                destination_folder,
+                cancellation,
+            ) {
+                return move_failed(client, action, &action.to_remote_path, error);
+            }
+            match landing(client, action, &action.to_remote_path)? {
+                Landing::Landed(mtime_kept) => {
+                    if !mtime_kept {
+                        completed.mtime_not_kept += 1;
+                    }
+                    Ok(MoveOutcome::Moved)
+                }
+                Landing::NotLanded(detail) => Ok(MoveOutcome::Deferred(
+                    DeferReason::RemoteChanged,
+                    detail,
+                    None,
+                )),
+            }
+        }
+        MoveSteps::MoveThenRename {
+            destination_folder,
+            intermediate,
+            new_name,
+        } => {
+            if let Err(error) = client.move_file(
+                root,
+                &action.from_remote_path,
+                destination_folder,
+                cancellation,
+            ) {
+                return move_failed(client, action, intermediate, error);
+            }
+            if let Landing::NotLanded(detail) = landing(client, action, intermediate)? {
+                return Ok(MoveOutcome::Deferred(
+                    DeferReason::RemoteChanged,
+                    detail,
+                    None,
+                ));
+            }
+            // No cancellation check between the two steps: the rename is one short request, and
+            // finishing it leaves the cleanest state.
+            rename_outcome(
+                action,
+                intermediate,
+                false,
+                client.rename_reporting(root, intermediate, new_name),
+                completed,
+            )
+        }
+    }
+}
+
+/// The outcome of a move's Rename of `renamed_from`: the whole move in the same folder
+/// (`first_step`), or the second step of a move to another folder and a new name.
+fn rename_outcome(
+    action: &crate::plan::MoveAction,
+    renamed_from: &str,
+    first_step: bool,
+    result: Result<RemotePathState>,
+    completed: &mut ExecutionReport,
+) -> Result<MoveOutcome> {
+    let left = if first_step {
+        format!("{renamed_from} was left as it is")
+    } else {
+        format!(
+            "the file is left at {renamed_from}, where the next run carries it as a same-folder \
+             rename"
+        )
+    };
+    match result {
+        Ok(RemotePathState::File {
+            size,
+            mtime_seconds,
+        }) if size == action.expected_size => {
+            if mtime_seconds.is_some_and(|mtime| mtime != action.source_snapshot.mtime_seconds) {
+                completed.mtime_not_kept += 1;
+            }
+            Ok(MoveOutcome::Moved)
+        }
+        Ok(_) => Ok(MoveOutcome::Deferred(
+            DeferReason::RemoteChanged,
+            format!(
+                "{} does not hold the {}-byte file renamed from {renamed_from}; nothing was \
+                 uploaded over it",
+                action.to_remote_path, action.expected_size
+            ),
+            None,
+        )),
+        // The new name was taken a moment after it was checked.
+        Err(error @ Error::RemoteRefused { code: 414, .. }) => Ok(MoveOutcome::Deferred(
+            DeferReason::RemoteChanged,
+            format!("{error}; {left}"),
+            None,
+        )),
+        // DSM refuses this name or this account's access to it, as it would refuse the upload.
+        Err(error @ Error::RemoteRefused { .. }) => {
+            let refusal = refusal_of(&error);
+            Ok(MoveOutcome::Deferred(
+                DeferReason::RemoteRefused,
+                format!("{error}; {left}"),
+                refusal,
+            ))
+        }
+        Err(Error::ContentVerificationFailed(path)) => Ok(MoveOutcome::Deferred(
+            DeferReason::RemoteChanged,
+            format!(
+                "DSM answered the rename of {renamed_from} as done and {path} holds nothing; \
+                 nothing was uploaded"
+            ),
+            None,
+        )),
+        // The session, the transport and cancellation concern every operation after this one.
+        Err(error) if error.is_session_failure() => Err(error),
+        // Refused before anything moved (the source gone, a comma that could address another
+        // entry): the file is uploaded instead.
+        Err(Error::UnsafeRemotePath { .. }) if first_step => Ok(MoveOutcome::FellBack(
+            crate::plan::MoveFallbackCause::CommaAmbiguous,
+        )),
+        Err(Error::Api { .. }) if first_step => Ok(MoveOutcome::FellBack(
+            crate::plan::MoveFallbackCause::MoveFailed,
+        )),
+        Err(error @ (Error::Api { .. } | Error::UnsafeRemotePath { .. })) => {
+            Ok(MoveOutcome::Deferred(
+                DeferReason::RemoteChanged,
+                format!("renaming {renamed_from} failed ({error}); {left}"),
+                None,
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A CopyMove that failed. Nothing moved when the task never started, or when DSM reports it
+/// failed and the source is where it was and nothing is at `landing`: the file is then uploaded.
+fn move_failed<O: SyncOperations>(
+    client: &O,
+    action: &crate::plan::MoveAction,
+    landing: &str,
+    error: Error,
+) -> Result<MoveOutcome> {
+    match error {
+        Error::ServerCopyNotStarted => Ok(MoveOutcome::FellBack(
+            crate::plan::MoveFallbackCause::MoveFailed,
+        )),
+        Error::ServerCopyFailed { .. } => {
+            let states = client
+                .remote_path_states(&[action.from_remote_path.clone(), landing.to_owned()])?;
+            let source_whole = matches!(
+                states.first(),
+                Some(RemotePathState::File { size, .. }) if *size == action.source_snapshot.size
+            );
+            if source_whole && matches!(states.get(1), Some(RemotePathState::Absent)) {
+                return Ok(MoveOutcome::FellBack(
+                    crate::plan::MoveFallbackCause::MoveFailed,
+                ));
+            }
+            Ok(MoveOutcome::Deferred(
+                DeferReason::ServerCopyFailed,
+                format!(
+                    "{error}; the move of {} left it or {landing} other than it found them, so \
+                     nothing was uploaded over either; the next run compares them again",
+                    action.from_remote_path
+                ),
+                None,
+            ))
+        }
+        other => Err(other),
+    }
+}
+
+/// What a CopyMove of the move's source left at `landing` and at the source, in one `getinfo`.
+fn landing<O: SyncOperations>(
+    client: &O,
+    action: &crate::plan::MoveAction,
+    landing: &str,
+) -> Result<Landing> {
+    let states =
+        client.remote_path_states(&[landing.to_owned(), action.from_remote_path.clone()])?;
+    Ok(match (states.first(), states.get(1)) {
+        (
+            Some(RemotePathState::File {
+                size,
+                mtime_seconds,
+            }),
+            Some(RemotePathState::Absent),
+        ) if *size == action.expected_size => Landing::Landed(
+            mtime_seconds.is_none_or(|mtime| mtime == action.source_snapshot.mtime_seconds),
+        ),
+        (_, Some(RemotePathState::Absent)) => Landing::NotLanded(format!(
+            "{landing} does not hold the {}-byte file moved there from {}; nothing was uploaded \
+             over it",
+            action.expected_size, action.from_remote_path
+        )),
+        _ => Landing::NotLanded(format!(
+            "{} is still on the NAS after its move to {landing}; nothing was uploaded",
+            action.from_remote_path
+        )),
+    })
+}
+
+/// Upload a move's new file instead, in this run, through the run's deposit, as a copy fallback
+/// is: observed, verified, and named with its cause. A mirror run keeps the move's source for its
+/// next run, named.
+#[allow(clippy::too_many_arguments)]
+fn upload_move_fallback<O: SyncOperations>(
+    client: &O,
+    root: &RemoteRoot,
+    deposit: &Deposit,
+    declared: &DeclaredDeposits,
+    observer_factory: &UploadObserverFactory,
+    cancellation: &CancellationToken,
+    action: &crate::plan::MoveAction,
+    cause: crate::plan::MoveFallbackCause,
+    breaker: &mut RefusalBreaker,
+    completed: &mut ExecutionReport,
+    deferrals: &mut DeferralIndex,
+    report: &mut impl FnMut(ExecutionEvent),
+) -> Result<()> {
+    if !upload_precondition_holds(client, &action.to_remote_path, None)? {
+        breaker.excluded();
+        completed.defer(
+            deferrals,
+            &action.to_relative,
+            DeferReason::RemoteChanged,
+            remote_changed_detail(&action.to_remote_path),
+            report,
+        );
+        return breaker.check();
+    }
+    match upload_through_deposit(
+        client,
+        root,
+        deposit,
+        declared,
+        &action.local,
+        &action.to_remote_path,
+        None,
+        observer_factory(&action.local),
+        cancellation,
+    ) {
+        Ok(None) => {}
+        Ok(Some(detail)) => {
+            breaker.excluded();
+            completed.defer(
+                deferrals,
+                &action.to_relative,
+                DeferReason::RemoteChanged,
+                detail,
+                report,
+            );
+            return breaker.check();
+        }
+        Err(error) => {
+            breaker.settled_by(&error, &action.to_relative);
+            completed.defer_local(deferrals, &action.to_relative, error, report)?;
+            return breaker.check();
+        }
+    }
+    breaker.accepted();
+    completed.uploaded += 1;
+    completed.uploaded_bytes = completed
+        .uploaded_bytes
+        .saturating_add(action.expected_size);
+    completed.move_fallbacks.push(crate::plan::MoveFallback {
+        relative: action.to_relative.clone(),
+        from_relative: Some(action.from_relative.clone()),
+        cause,
+    });
+    cancellation.tick();
+    report(ExecutionEvent::MoveFallbackUploaded {
+        relative: action.to_relative.clone(),
+        from_relative: action.from_relative.clone(),
+        cause,
+        bytes: action.expected_size,
+    });
+    if action.mirror {
+        completed
+            .move_sources_kept
+            .push(action.from_relative.clone());
+        report(ExecutionEvent::MoveSourceKept {
+            relative: action.from_relative.clone(),
+            remote_path: action.from_remote_path.clone(),
+        });
+    }
+    breaker.check()
+}
+
 /// True when a kept deletion lies beneath `relative`.
 ///
 /// A range query rather than a scan: the set is ordered, so every candidate starts at the prefix.
@@ -3157,6 +3739,9 @@ pub fn populate_plan_digests_with_listings(
     incomplete: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Vec<DeferredPath>> {
+    // No move proofs here: a caller that plans moves (`server_rename`) passes its scope and its
+    // Rename support through `populate_plan_digests_evidenced`.
+    let root_scope = crate::plan::Scope::root();
     populate_plan_digests_evidenced(
         client,
         local,
@@ -3165,8 +3750,10 @@ pub fn populate_plan_digests_with_listings(
         DigestSelection {
             compare,
             server_copy,
+            server_rename: false,
             delete,
             incomplete,
+            scope: &root_scope,
         },
         None,
         cancellation,
@@ -3179,9 +3766,26 @@ pub fn populate_plan_digests_with_listings(
 pub struct DigestSelection<'a> {
     pub compare: CompareMode,
     pub server_copy: bool,
+    /// Whether the run plans moves (this DSM offers Rename): the pass then reads the server-side
+    /// MD5s a move proof needs. See [`crate::plan::select_move_proof_digests`].
+    pub server_rename: bool,
     pub delete: bool,
     /// Folders DSM listed short; see [`populate_plan_digests_with_listings`].
     pub incomplete: &'a [String],
+    /// The run's scope: a move's source must lie in it, as a deletion's must.
+    pub scope: &'a crate::plan::Scope,
+}
+
+impl DigestSelection<'_> {
+    fn moves(&self) -> crate::plan::MoveOptions<'_> {
+        crate::plan::MoveOptions {
+            compare: self.compare,
+            delete: self.delete,
+            server_copy: self.server_copy,
+            server_rename: self.server_rename,
+            scope: self.scope,
+        }
+    }
 }
 
 /// [`populate_plan_digests_with_listings`], letting `evidence` vouch for comparison pairs instead
@@ -3204,6 +3808,7 @@ pub fn populate_plan_digests_evidenced(
         server_copy,
         delete,
         incomplete,
+        ..
     } = selection;
     let mut report = crate::digest_evidence::EvidenceReport::default();
     let mut deferred = Vec::new();
@@ -3240,6 +3845,14 @@ pub fn populate_plan_digests_evidenced(
                 delete,
                 incomplete,
             );
+            // A move-proof candidate's deletion guard waits for the proof: a file about to be
+            // moved is not deleted, so its guard is never downloaded (see `prove_moves_live`).
+            let proof =
+                crate::plan::select_move_proof_digests(local, remote, rules, selection.moves());
+            let held: BTreeSet<String> = strong.intersection(&proof.remote).cloned().collect();
+            for relative in &held {
+                strong.remove(relative);
+            }
             let mut evidence = evidence;
             let vouched = match evidence.as_deref_mut() {
                 Some(source) => {
@@ -3259,9 +3872,27 @@ pub fn populate_plan_digests_evidenced(
                 remote,
                 &mut comparison,
                 &mut strong,
+                &proof.remote,
                 &mut deferred,
                 cancellation,
             )?;
+            // The guards held back for a proof that did not make the file a move source are
+            // downloaded now, exactly as they would have been: its deletion is planned as before.
+            let sources =
+                crate::plan::planned_move_sources(local, remote, rules, selection.moves());
+            let guards: BTreeSet<String> = held.difference(&sources).cloned().collect();
+            if !guards.is_empty() {
+                let failed = client.populate_remote_content_fingerprints_deferring(
+                    remote,
+                    &guards,
+                    cancellation,
+                )?;
+                for (relative, error) in failed {
+                    let reason = remote_digest_reason(&error);
+                    deferred.push(withhold(local, relative, reason, &error));
+                }
+                strong.extend(guards);
+            }
             if !vouched.canaries.is_empty() {
                 crate::digest_evidence::check_canaries(
                     local,
@@ -3284,6 +3915,7 @@ pub fn populate_plan_digests_evidenced(
                     remote,
                     &mut redo,
                     &mut BTreeSet::new(),
+                    &BTreeSet::new(),
                     &mut deferred,
                     cancellation,
                 )?;
@@ -3324,19 +3956,82 @@ pub fn populate_plan_digests_evidenced(
                 deferred.push(withhold(local, relative, reason, &error));
             }
         }
-        CompareMode::Force | CompareMode::Metadata | CompareMode::SizeOnly => {}
+        CompareMode::Metadata | CompareMode::SizeOnly => {
+            prove_moves_by_metadata(
+                client,
+                local,
+                remote,
+                rules,
+                &selection,
+                &mut deferred,
+                cancellation,
+            )?;
+        }
+        CompareMode::Force => {}
     }
     Ok((deferred, report))
 }
 
+/// The move proofs of a metadata or size-only run, which reads no content otherwise: the live
+/// fingerprint of each new local file with a candidate, and File Station's MD5 of the candidates.
+///
+/// Never fails the run for a proof it could not make: the new file is then uploaded, named
+/// `md5-unavailable` by the plan. A DSM without the MD5 API asks for nothing. A NAS that cannot
+/// produce MD5s at all trips the digest breaker, which ends the proofs, not the run. A new file that
+/// cannot be read is deferred by name, as its upload's promotion would have deferred it.
+fn prove_moves_by_metadata(
+    client: &ApiClient,
+    local: &mut LocalInventory,
+    remote: &mut RemoteInventory,
+    rules: &IgnoreRules,
+    selection: &DigestSelection<'_>,
+    deferred: &mut Vec<DeferredPath>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    let proof = crate::plan::select_move_proof_digests(local, remote, rules, selection.moves());
+    if proof.remote.is_empty() || client.require_content_api().is_err() {
+        return Ok(());
+    }
+    let mut unreadable = Vec::new();
+    client.keep_session_alive_while(crate::api::SESSION_KEEPALIVE_INTERVAL, || -> Result<()> {
+        for relative in &proof.local {
+            cancellation.check()?;
+            let Some(entry) = local.entries.get_mut(relative) else {
+                continue;
+            };
+            if let Err(error) = crate::local::promote_to_full_fingerprint(entry, cancellation) {
+                let Some(reason) = DeferReason::for_local_error(&error) else {
+                    return Err(error);
+                };
+                unreadable.push((relative.clone(), reason, error));
+            }
+        }
+        Ok(())
+    })?;
+    for (relative, reason, error) in unreadable {
+        deferred.push(withhold(local, relative, reason, &error));
+    }
+    match client.populate_remote_content_md5_deferring(remote, &proof.remote, cancellation) {
+        // A candidate whose MD5 failed proves nothing: its new file is uploaded and named
+        // `md5-unavailable` by the plan, with the candidate. Nothing is withheld: the candidate is
+        // remote-only and no comparison or deletion rests on this digest.
+        Ok(failed) => drop(failed),
+        Err(Error::RemoteDigestsFailing { .. }) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 /// Hash every local file still without a digest and ask File Station for the `comparison` and
 /// `strong` remote digests, withholding each file either side could not produce.
+#[allow(clippy::too_many_arguments)]
 fn populate_digests_live(
     client: &ApiClient,
     local: &mut LocalInventory,
     remote: &mut RemoteInventory,
     comparison: &mut BTreeSet<String>,
     strong: &mut BTreeSet<String>,
+    move_proof: &BTreeSet<String>,
     deferred: &mut Vec<DeferredPath>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
@@ -3354,13 +4049,29 @@ fn populate_digests_live(
         strong.remove(&relative);
         deferred.push(withhold(local, relative, reason, &error));
     }
-    let failed_remote = client.populate_remote_content_digests_deferring(
-        remote,
-        comparison,
-        strong,
-        cancellation,
-    )?;
+    // The move proofs ride in the same MD5 pass as the comparison, and never in `comparison`
+    // itself: the pair index learns nothing from them.
+    let with_proofs;
+    let md5 = if move_proof.is_empty() {
+        &*comparison
+    } else {
+        with_proofs = comparison
+            .union(move_proof)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        &with_proofs
+    };
+    let failed_remote =
+        client.populate_remote_content_digests_deferring(remote, md5, strong, cancellation)?;
     for (relative, error) in failed_remote {
+        // A proof that failed is not a deferral: the remote-only candidate is not withheld, and
+        // its new file is uploaded, named `md5-unavailable` by the plan with the candidate.
+        if move_proof.contains(&relative)
+            && !comparison.contains(&relative)
+            && !strong.contains(&relative)
+        {
+            continue;
+        }
         let reason = remote_digest_reason(&error);
         deferred.push(withhold(local, relative, reason, &error));
     }
@@ -3435,16 +4146,21 @@ pub fn promote_upload_fingerprints_deferring(
 ) -> Result<Vec<DeferredPath>> {
     let mut deferred = Vec::new();
     client.keep_session_alive_while(crate::api::SESSION_KEEPALIVE_INTERVAL, || -> Result<()> {
-        for upload in &mut plan.uploads {
+        // A move's new file is uploaded if the move falls back, so it is held to the same
+        // strength. The proof already fingerprinted it in full; this reads nothing again then.
+        let locals = plan
+            .uploads
+            .iter_mut()
+            .map(|upload| &mut upload.local)
+            .chain(plan.moves.iter_mut().map(|action| &mut action.local));
+        for local in locals {
             cancellation.check()?;
-            if let Err(error) =
-                crate::local::promote_to_full_fingerprint(&mut upload.local, cancellation)
-            {
+            if let Err(error) = crate::local::promote_to_full_fingerprint(local, cancellation) {
                 let Some(reason) = DeferReason::for_local_error(&error) else {
                     return Err(error);
                 };
                 deferred.push(DeferredPath {
-                    relative: upload.local.relative.clone(),
+                    relative: local.relative.clone(),
                     reason,
                     detail: error.to_string(),
                 });
@@ -3474,6 +4190,19 @@ pub fn remove_deferred_from_plan(
         .retain(|action| deferrals.covering(&action.local.relative).is_none());
     plan.copies
         .retain(|action| deferrals.covering(&action.to_relative).is_none());
+    // A move whose new file is deferred is not made, and its source stays where it is: named as
+    // depending on the new file, so a folder above it is kept with it rather than found non-empty.
+    let mut sources = DeferralIndex::default();
+    plan.moves
+        .retain(|action| match deferrals.covering(&action.to_relative) {
+            Some(reason) => {
+                let record = withheld_with(&action.from_relative, &action.to_relative, reason);
+                sources.insert(&record.relative, reason);
+                withheld.push(record);
+                false
+            }
+            None => true,
+        });
     plan.pre_deletes
         .retain(|action| deferrals.covering(&action.relative).is_none());
     plan.post_deletes.retain(|action| {
@@ -3485,7 +4214,8 @@ pub fn remove_deferred_from_plan(
                     .covering(&guard.local.relative)
                     .map(|reason| (guard.local.relative.as_str(), reason))
             })
-            .or_else(|| deferrals.spelling_related(&action.relative));
+            .or_else(|| deferrals.spelling_related(&action.relative))
+            .or_else(|| sources.spelling_related(&action.relative));
         match related {
             Some((other, reason)) => {
                 withheld.push(withheld_with(&action.relative, other, reason));
@@ -3629,6 +4359,7 @@ pub fn protect_skipped_remote_entries(
         plan.uploads
             .retain(|action| !replaced(&action.local.relative));
         plan.copies.retain(|action| !replaced(&action.to_relative));
+        plan.moves.retain(|action| !replaced(&action.to_relative));
         plan.creates.retain(|action| !replaced(&action.relative));
         plan.pre_deletes
             .retain(|action| !replaced(&action.relative));
@@ -3901,6 +4632,7 @@ pub fn withhold_comma_ambiguous_mutations(
                 keep
             });
             plan.copies.retain(|action| !replaced(&action.to_relative));
+            plan.moves.retain(|action| !replaced(&action.to_relative));
             plan.creates.retain(|action| !replaced(&action.relative));
             plan.pre_deletes
                 .retain(|action| !replaced(&action.relative));
@@ -3936,6 +4668,41 @@ pub fn withhold_comma_ambiguous_mutations(
         }
     }
     plan.copies = copies;
+
+    // A move names its source in a path list (CopyMove and Rename), and a two-step move its
+    // intermediate too. One that could address another entry is uploaded instead, named
+    // `comma-ambiguous`; the source stays, kept by a mirror run for its next one.
+    let mut moves = Vec::with_capacity(plan.moves.len());
+    for action in std::mem::take(&mut plan.moves) {
+        let ambiguous = addressable(&action.from_remote_path)?.is_some()
+            || match action.steps.intermediate() {
+                Some(intermediate) => addressable(intermediate)?.is_some(),
+                None => false,
+            };
+        if !ambiguous {
+            moves.push(action);
+            continue;
+        }
+        plan.move_fallbacks.push(crate::plan::MoveFallback {
+            relative: action.to_relative.clone(),
+            from_relative: Some(action.from_relative.clone()),
+            cause: crate::plan::MoveFallbackCause::CommaAmbiguous,
+        });
+        if action.mirror {
+            plan.move_sources_kept.push(crate::plan::KeptMoveSource {
+                relative: action.from_relative.clone(),
+                remote_path: action.from_remote_path.clone(),
+            });
+        }
+        plan.upload_bytes = plan.upload_bytes.saturating_add(action.local.size);
+        plan.uploads.push(crate::plan::UploadAction {
+            local: action.local,
+            remote_path: action.to_remote_path,
+            reason: crate::plan::ChangeReason::MissingRemote,
+            expected_remote: None,
+        });
+    }
+    plan.moves = moves;
     Ok(deferred)
 }
 
@@ -4180,6 +4947,7 @@ pub fn reconciliation_options(run: &PlanOptions, compare: CompareMode) -> PlanOp
         max_delete: usize::MAX,
         compare,
         server_copy: run.server_copy,
+        server_rename: run.server_rename,
         scope: run.scope.clone(),
     }
 }
@@ -4304,6 +5072,18 @@ pub fn ensure_reconciled(
             verdict.pending("create", &action.relative, CAUSE_STILL_MISSING);
         }
     }
+    for action in &rebuilt.moves {
+        if deferred.relates_to(&action.to_relative) {
+            continue;
+        }
+        verdict.file(
+            "move",
+            &action.local,
+            &action.to_remote_path,
+            &first,
+            &written,
+        );
+    }
     for action in &rebuilt.copies {
         if deferred.relates_to(&action.to_relative) {
             continue;
@@ -4339,6 +5119,12 @@ pub fn ensure_reconciled(
     }
     for action in &rebuilt.post_deletes {
         if deferred.relates_to(&action.relative) {
+            continue;
+        }
+        // A move source this run left on the NAS, or a folder holding one, was named when the
+        // move fell back or was deferred, or when the plan kept it: a mirror run deletes it next
+        // time, under its usual guard.
+        if written.holds_move_source(&action.relative) {
             continue;
         }
         if written.deleted(&action.relative) {
@@ -4609,6 +5395,9 @@ struct ExecutedWrites<'plan> {
     created: HashSet<&'plan str>,
     /// NAS entries (as the plan found them) a case-only rename was scheduled for.
     renamed: HashSet<&'plan str>,
+    /// The sources of the plan's moves, and the move sources it kept: still on the NAS whenever
+    /// the move did not happen, which the run named (a fallback, a deferral, a kept source).
+    move_sources: BTreeSet<&'plan str>,
 }
 
 impl<'plan> ExecutedWrites<'plan> {
@@ -4620,6 +5409,12 @@ impl<'plan> ExecutedWrites<'plan> {
             .chain(
                 executed
                     .copies
+                    .iter()
+                    .map(|action| action.to_relative.as_str()),
+            )
+            .chain(
+                executed
+                    .moves
                     .iter()
                     .map(|action| action.to_relative.as_str()),
             )
@@ -4643,7 +5438,33 @@ impl<'plan> ExecutedWrites<'plan> {
                 .iter()
                 .map(|action| action.from_relative.as_str())
                 .collect(),
+            move_sources: executed
+                .moves
+                .iter()
+                .map(|action| action.from_relative.as_str())
+                .chain(
+                    executed
+                        .move_sources_kept
+                        .iter()
+                        .map(|source| source.relative.as_str()),
+                )
+                .collect(),
         }
+    }
+
+    /// Whether `relative` is a move source of the run, or a folder holding one.
+    fn holds_move_source(&self, relative: &str) -> bool {
+        if self.move_sources.contains(relative) {
+            return true;
+        }
+        let prefix = format!("{relative}/");
+        self.move_sources
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|candidate| relative.is_empty() || candidate.starts_with(&prefix))
     }
 
     fn exactly(&self, relative: &str) -> bool {
@@ -4710,6 +5531,14 @@ mod tests {
         /// A local path removed when the remote path is deleted: a source changing again between
         /// a deletion's presence check and the kept deletion's upload.
         remove_on_delete: Option<(String, PathBuf)>,
+        /// A simulated NAS, path to (size, mtime), for the moves phase: `remote_path_state`
+        /// answers from it, and a rename or a move changes it. `None` keeps every other test's
+        /// answers (absent, unless `remote_occupied`).
+        nas: Option<SimulatedNas>,
+        /// What a rename fails with, before the NAS changes.
+        rename_error: Option<fn() -> Error>,
+        /// What a CopyMove move fails with, before the NAS changes.
+        move_error: Option<fn() -> Error>,
     }
 
     /// The one entry a streaming [`MockOperations`] fails immediately.
@@ -4776,6 +5605,23 @@ mod tests {
 
         fn rename(&self, _root: &RemoteRoot, remote_path: &str, new_name: &str) -> Result<String> {
             self.event(format!("rename:{remote_path}->{new_name}"));
+            if let Some(error) = self.rename_error {
+                return Err(error());
+            }
+            if let Some(nas) = &self.nas {
+                let (parent, _) = crate::path::parent_and_name(remote_path)?;
+                let renamed = format!("{parent}/{new_name}");
+                let mut nas = nas.lock().unwrap();
+                let file = nas.remove(remote_path).ok_or_else(|| Error::Api {
+                    api: "SYNO.FileStation.Rename".to_owned(),
+                    operation: "rename".to_owned(),
+                    code: 408,
+                    description: String::new(),
+                    details: Vec::new(),
+                })?;
+                nas.insert(renamed.clone(), file);
+                return Ok(renamed);
+            }
             match self.fail_rename {
                 Some(code) => Err(Error::Api {
                     api: "SYNO.FileStation.Rename".to_owned(),
@@ -4808,6 +5654,26 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn move_file(
+            &self,
+            _root: &RemoteRoot,
+            source_path: &str,
+            destination_folder: &str,
+            _cancellation: &CancellationToken,
+        ) -> Result<()> {
+            self.event(format!("move:{source_path}->{destination_folder}"));
+            if let Some(error) = self.move_error {
+                return Err(error());
+            }
+            if let Some(nas) = &self.nas {
+                let (_, name) = crate::path::parent_and_name(source_path)?;
+                let mut nas = nas.lock().unwrap();
+                let file = nas.remove(source_path).ok_or(Error::ServerCopyNotStarted)?;
+                nas.insert(format!("{destination_folder}/{name}"), file);
+            }
+            Ok(())
         }
 
         fn verify_remote_snapshot_batch(
@@ -4844,7 +5710,17 @@ mod tests {
         fn remote_path_state(&self, remote_path: &str) -> Result<RemotePathState> {
             Ok(match &self.remote_occupied {
                 Some((path, state)) if path == remote_path => *state,
-                _ => RemotePathState::Absent,
+                _ => match self
+                    .nas
+                    .as_ref()
+                    .and_then(|nas| nas.lock().unwrap().get(remote_path).copied())
+                {
+                    Some((size, mtime)) => RemotePathState::File {
+                        size,
+                        mtime_seconds: Some(mtime),
+                    },
+                    None => RemotePathState::Absent,
+                },
             })
         }
 
@@ -5009,6 +5885,7 @@ mod tests {
                 remote_path: "/share/root/folder".to_owned(),
                 reason: ChangeReason::MissingRemote,
             }],
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: vec![UploadAction {
                 local: local("file.txt"),
@@ -5026,6 +5903,8 @@ mod tests {
                 destination_guard: None,
             }],
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 1,
@@ -6507,6 +7386,17 @@ mod tests {
                     self.$inner.remote_path_state(remote_path)
                 }
 
+                fn move_file(
+                    &self,
+                    root: &RemoteRoot,
+                    source_path: &str,
+                    destination_folder: &str,
+                    cancellation: &CancellationToken,
+                ) -> Result<()> {
+                    self.$inner
+                        .move_file(root, source_path, destination_folder, cancellation)
+                }
+
                 fn upload(
                     &self,
                     local: &LocalEntry,
@@ -7041,10 +7931,13 @@ mod tests {
             rules: crate::local::IgnoreRules::none(),
             pre_deletes: Vec::new(),
             creates: Vec::new(),
+            moves: Vec::new(),
             copies: Vec::new(),
             uploads: Vec::new(),
             post_deletes: Vec::new(),
             renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
             unchanged_files: 0,
             protected_entries: 0,
             upload_bytes: 0,
@@ -8820,4 +9713,806 @@ mod tests {
             Some("g|h\nfake=1")
         );
     }
+
+    // ---------------------------------------------------------------- moves
+
+    const MOVE_DIGEST: [u8; 16] = [3; 16];
+
+    fn move_action(
+        from: &str,
+        to: &str,
+        steps: crate::plan::MoveSteps,
+        mirror: bool,
+    ) -> crate::plan::MoveAction {
+        let digest = crate::integrity::ContentMd5::from_bytes(MOVE_DIGEST);
+        crate::plan::MoveAction {
+            from_relative: from.to_owned(),
+            from_remote_path: format!("/share/root/{from}"),
+            from_local_relative: from.to_owned(),
+            to_relative: to.to_owned(),
+            to_remote_path: format!("/share/root/{to}"),
+            local: local_with_digest(to, digest),
+            expected_size: 1,
+            content_md5: digest,
+            proof: crate::integrity::ContentMatch::Md5Only,
+            source_snapshot: file_snapshot(7, None),
+            steps,
+            mirror,
+        }
+    }
+
+    fn rename_step(new_name: &str) -> crate::plan::MoveSteps {
+        crate::plan::MoveSteps::Rename {
+            new_name: new_name.to_owned(),
+        }
+    }
+
+    fn move_step(folder: &str) -> crate::plan::MoveSteps {
+        crate::plan::MoveSteps::Move {
+            destination_folder: format!("/share/root/{folder}"),
+        }
+    }
+
+    fn two_steps(folder: &str, old_name: &str, new_name: &str) -> crate::plan::MoveSteps {
+        crate::plan::MoveSteps::MoveThenRename {
+            destination_folder: format!("/share/root/{folder}"),
+            intermediate: format!("/share/root/{folder}/{old_name}"),
+            new_name: new_name.to_owned(),
+        }
+    }
+
+    fn moves_plan(moves: Vec<crate::plan::MoveAction>) -> SyncPlan {
+        SyncPlan {
+            source_root: absent_source_root(),
+            scope: crate::plan::Scope::root(),
+            rules: crate::local::IgnoreRules::none(),
+            pre_deletes: Vec::new(),
+            creates: Vec::new(),
+            moves,
+            copies: Vec::new(),
+            uploads: Vec::new(),
+            post_deletes: Vec::new(),
+            renames: Vec::new(),
+            move_fallbacks: Vec::new(),
+            move_sources_kept: Vec::new(),
+            unchanged_files: 0,
+            protected_entries: 0,
+            upload_bytes: 0,
+            skipped: Vec::new(),
+            link_guard_unchecked: 0,
+            pair_index: None,
+            request_floor: None,
+        }
+    }
+
+    type SimulatedNas = Arc<Mutex<BTreeMap<String, (u64, i64)>>>;
+
+    fn simulated_nas(files: &[&str]) -> SimulatedNas {
+        Arc::new(Mutex::new(
+            files
+                .iter()
+                .map(|path| (format!("/share/root/{path}"), (1, 7)))
+                .collect(),
+        ))
+    }
+
+    fn nas_paths(nas: &SimulatedNas) -> Vec<String> {
+        nas.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn with_nas(nas: &SimulatedNas) -> MockOperations {
+        MockOperations {
+            nas: Some(Arc::clone(nas)),
+            ..MockOperations::default()
+        }
+    }
+
+    fn run_moves<O: SyncOperations>(
+        client: &O,
+        plan: &SyncPlan,
+    ) -> Result<(ExecutionReport, Vec<ExecutionEvent>)> {
+        let mut events = Vec::new();
+        let report = execute_with(
+            client,
+            &RemoteRoot::parse("/share/root").unwrap(),
+            plan,
+            ExecuteOptions {
+                jobs: 1,
+                dry_run: false,
+                deposit: Deposit::default(),
+            },
+            |event| events.push(event),
+        )?;
+        Ok((report, events))
+    }
+
+    fn fallbacks(report: &ExecutionReport) -> Vec<(&str, crate::plan::MoveFallbackCause)> {
+        report
+            .move_fallbacks
+            .iter()
+            .map(|fallback| (fallback.relative.as_str(), fallback.cause))
+            .collect()
+    }
+
+    fn api_error(code: i64) -> Error {
+        Error::Api {
+            api: "SYNO.FileStation.Rename".to_owned(),
+            operation: "rename".to_owned(),
+            code,
+            description: String::new(),
+            details: Vec::new(),
+        }
+    }
+
+    fn refused(code: i64) -> Error {
+        Error::RemoteRefused {
+            operation: "SYNO.FileStation.Rename.rename".to_owned(),
+            path: "/share/root/b/y.bin".to_owned(),
+            code,
+            description: "refused".to_owned(),
+        }
+    }
+
+    /// A rename in one folder is one File Station Rename: nothing is uploaded or downloaded, and
+    /// the NAS holds the new name only.
+    #[test]
+    fn a_same_folder_move_is_one_rename_and_nothing_is_uploaded() {
+        let nas = simulated_nas(&["a/old.txt"]);
+        let client = with_nas(&nas);
+        let plan = moves_plan(vec![move_action(
+            "a/old.txt",
+            "a/new.txt",
+            rename_step("new.txt"),
+            false,
+        )]);
+        let (report, events) = run_moves(&client, &plan).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(report.mtime_not_kept, 0);
+        assert!(report.move_fallbacks.is_empty());
+        assert!(report.deferred.is_empty());
+        assert_eq!(
+            events,
+            [ExecutionEvent::Moved {
+                from_remote_path: "/share/root/a/old.txt".to_owned(),
+                to_remote_path: "/share/root/a/new.txt".to_owned(),
+            }]
+        );
+        assert_eq!(
+            events[0].to_string(),
+            "moved on the NAS: /share/root/a/old.txt -> /share/root/a/new.txt"
+        );
+        assert_eq!(nas_paths(&nas), ["/share/root/a/new.txt"]);
+        assert_eq!(
+            *client.events.lock().unwrap(),
+            ["open:a/new.txt", "rename:/share/root/a/old.txt->new.txt"]
+        );
+    }
+
+    /// The same name in another folder is one CopyMove, checked at both ends; another folder and
+    /// another name is the CopyMove, then the Rename.
+    #[test]
+    fn a_move_to_another_folder_is_a_copymove_and_a_new_name_is_renamed_after_it() {
+        let nas = simulated_nas(&["a/x.bin"]);
+        let client = with_nas(&nas);
+        let plan = moves_plan(vec![move_action(
+            "a/x.bin",
+            "b/x.bin",
+            move_step("b"),
+            false,
+        )]);
+        let (report, _) = run_moves(&client, &plan).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(nas_paths(&nas), ["/share/root/b/x.bin"]);
+        assert_eq!(
+            *client.events.lock().unwrap(),
+            ["open:b/x.bin", "move:/share/root/a/x.bin->/share/root/b"]
+        );
+
+        let nas = simulated_nas(&["a/x.bin"]);
+        let client = with_nas(&nas);
+        let plan = moves_plan(vec![move_action(
+            "a/x.bin",
+            "b/y.bin",
+            two_steps("b", "x.bin", "y.bin"),
+            false,
+        )]);
+        let (report, _) = run_moves(&client, &plan).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(nas_paths(&nas), ["/share/root/b/y.bin"]);
+        assert_eq!(
+            *client.events.lock().unwrap(),
+            [
+                "open:b/y.bin",
+                "move:/share/root/a/x.bin->/share/root/b",
+                "rename:/share/root/b/x.bin->y.bin"
+            ]
+        );
+    }
+
+    /// DSM not keeping the source's modification time is counted, not fatal: the bytes did not
+    /// cross the wire.
+    #[test]
+    fn a_move_whose_time_was_not_kept_is_counted() {
+        let nas = simulated_nas(&["a/x.bin"]);
+        let client = with_nas(&nas);
+        let mut action = move_action("a/x.bin", "b/x.bin", move_step("b"), false);
+        action.source_snapshot.mtime_seconds = 7;
+        nas.lock()
+            .unwrap()
+            .insert("/share/root/a/x.bin".to_owned(), (1, 7));
+        // The simulated move keeps the time; a stale expectation reads as not kept.
+        action.source_snapshot.mtime_seconds = 6;
+        let (report, _) = run_moves(&client, &moves_plan(vec![action])).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.mtime_not_kept, 1);
+    }
+
+    /// A destination, or the name a two-step move passes through, that holds an entry the plan did
+    /// not see is left as found: nothing moves and nothing is uploaded over it.
+    #[test]
+    fn a_taken_destination_is_left_as_found_and_nothing_moves_or_uploads() {
+        for (action, taken) in [
+            (
+                move_action("a/old.txt", "a/new.txt", rename_step("new.txt"), false),
+                "/share/root/a/new.txt",
+            ),
+            (
+                move_action(
+                    "a/x.bin",
+                    "b/y.bin",
+                    two_steps("b", "x.bin", "y.bin"),
+                    false,
+                ),
+                "/share/root/b/x.bin",
+            ),
+        ] {
+            let nas = simulated_nas(&[&action.from_relative]);
+            let client = MockOperations {
+                remote_occupied: Some((
+                    taken.to_owned(),
+                    RemotePathState::File {
+                        size: 9,
+                        mtime_seconds: Some(1),
+                    },
+                )),
+                ..with_nas(&nas)
+            };
+            let to = action.to_relative.clone();
+            let (report, _) = run_moves(&client, &moves_plan(vec![action])).unwrap();
+            assert_eq!(report.moved + report.uploaded, 0);
+            assert_eq!(
+                named(&report.deferred),
+                [(to.as_str(), DeferReason::RemoteChanged)]
+            );
+            assert!(report.deferred[0].detail.contains(taken));
+            assert_eq!(nas_paths(&nas).len(), 1, "nothing moved");
+        }
+    }
+
+    /// A source that changed after planning, or an old name that is back locally, is not moved:
+    /// the new file is uploaded in the same run, named with its cause, and the source stays. A
+    /// mirror run keeps the source for its next run, named, instead of deleting it now.
+    #[test]
+    fn a_move_that_cannot_be_made_falls_back_to_an_upload_and_keeps_its_source() {
+        for mirror in [false, true] {
+            let nas = simulated_nas(&["a/old.txt"]);
+            let client = MockOperations {
+                fail_live_snapshot_path: Some("/share/root/a/old.txt".to_owned()),
+                ..with_nas(&nas)
+            };
+            let plan = moves_plan(vec![move_action(
+                "a/old.txt",
+                "a/new.txt",
+                rename_step("new.txt"),
+                mirror,
+            )]);
+            let (report, events) = run_moves(&client, &plan).unwrap();
+            assert_eq!(report.moved, 0);
+            assert_eq!(report.uploaded, 1);
+            assert_eq!(report.uploaded_bytes, 1);
+            assert_eq!(
+                fallbacks(&report),
+                [("a/new.txt", crate::plan::MoveFallbackCause::SourceChanged)]
+            );
+            assert_eq!(nas_paths(&nas), ["/share/root/a/old.txt"]);
+            assert!(
+                client
+                    .events
+                    .lock()
+                    .unwrap()
+                    .contains(&"upload:a/new.txt".to_owned())
+            );
+            let fallback = ExecutionEvent::MoveFallbackUploaded {
+                relative: "a/new.txt".to_owned(),
+                from_relative: "a/old.txt".to_owned(),
+                cause: crate::plan::MoveFallbackCause::SourceChanged,
+                bytes: 1,
+            };
+            assert!(fallback.to_string().contains("source-changed"));
+            assert!(events.contains(&fallback));
+            let kept = ExecutionEvent::MoveSourceKept {
+                relative: "a/old.txt".to_owned(),
+                remote_path: "/share/root/a/old.txt".to_owned(),
+            };
+            assert!(
+                kept.to_string()
+                    .contains(crate::plan::MOVE_SOURCE_KEPT_CAUSE)
+            );
+            assert_eq!(events.contains(&kept), mirror);
+            assert_eq!(report.move_sources_kept.len(), usize::from(mirror));
+        }
+
+        // The old name back locally.
+        let source =
+            std::env::temp_dir().join(format!("sdsync-move-old-name-back-{}", std::process::id()));
+        std::fs::create_dir_all(source.join("a")).unwrap();
+        std::fs::write(source.join("a/old.txt"), b"x").unwrap();
+        let nas = simulated_nas(&["a/old.txt"]);
+        let client = with_nas(&nas);
+        let mut plan = moves_plan(vec![move_action(
+            "a/old.txt",
+            "a/new.txt",
+            rename_step("new.txt"),
+            false,
+        )]);
+        plan.source_root = source.clone();
+        let (report, _) = run_moves(&client, &plan).unwrap();
+        std::fs::remove_dir_all(&source).unwrap();
+        assert_eq!(
+            fallbacks(&report),
+            [("a/new.txt", crate::plan::MoveFallbackCause::OldNameBack)]
+        );
+        assert_eq!(nas_paths(&nas), ["/share/root/a/old.txt"]);
+    }
+
+    /// A CopyMove that never started, or that DSM reports failed while the source is whole and
+    /// nothing is at the destination, moved nothing: the file is uploaded. One that failed and
+    /// left something is not uploaded over.
+    #[test]
+    fn a_failed_copymove_falls_back_only_when_nothing_moved() {
+        for error in [(|| Error::ServerCopyNotStarted) as fn() -> Error, || {
+            Error::ServerCopyFailed {
+                destination: "/share/root/b/x.bin".to_owned(),
+                detail: "1000".to_owned(),
+            }
+        }] {
+            let nas = simulated_nas(&["a/x.bin"]);
+            let client = MockOperations {
+                move_error: Some(error),
+                ..with_nas(&nas)
+            };
+            let plan = moves_plan(vec![move_action(
+                "a/x.bin",
+                "b/x.bin",
+                move_step("b"),
+                false,
+            )]);
+            let (report, _) = run_moves(&client, &plan).unwrap();
+            assert_eq!(
+                fallbacks(&report),
+                [("b/x.bin", crate::plan::MoveFallbackCause::MoveFailed)]
+            );
+            assert_eq!(report.uploaded, 1);
+        }
+
+        // Something at the destination after a failed task: kept, and named.
+        let nas = simulated_nas(&["a/x.bin", "b/x.bin"]);
+        let client = MockOperations {
+            move_error: Some(|| Error::ServerCopyFailed {
+                destination: "/share/root/b/x.bin".to_owned(),
+                detail: "1000".to_owned(),
+            }),
+            ..with_nas(&nas)
+        };
+        // The destination appears during the task, after the precondition read it as absent.
+        nas.lock().unwrap().remove("/share/root/b/x.bin");
+        let plan = moves_plan(vec![move_action(
+            "a/x.bin",
+            "b/x.bin",
+            move_step("b"),
+            false,
+        )]);
+        let landed_partial = MoveDuringTask {
+            inner: client,
+            appear: "/share/root/b/x.bin".to_owned(),
+        };
+        let (report, _) = run_moves(&landed_partial, &plan).unwrap();
+        assert_eq!(report.uploaded, 0);
+        assert_eq!(
+            named(&report.deferred),
+            [("b/x.bin", DeferReason::ServerCopyFailed)]
+        );
+
+        // Any other failure of the task concerns the run.
+        let client = MockOperations {
+            move_error: Some(|| Error::Cancelled),
+            ..with_nas(&simulated_nas(&["a/x.bin"]))
+        };
+        assert!(matches!(run_moves(&client, &plan), Err(Error::Cancelled)));
+    }
+
+    /// The second step of a two-step move refused: the file is left at the intermediate name,
+    /// where the next run carries it as a same-folder rename, and nothing is uploaded.
+    #[test]
+    fn a_rename_refused_after_the_move_leaves_the_intermediate_and_uploads_nothing() {
+        for (error, reason) in [
+            (
+                (|| refused(414)) as fn() -> Error,
+                DeferReason::RemoteChanged,
+            ),
+            (|| refused(418), DeferReason::RemoteRefused),
+            (|| api_error(900), DeferReason::RemoteChanged),
+            (
+                || Error::ContentVerificationFailed("/share/root/b/y.bin".to_owned()),
+                DeferReason::RemoteChanged,
+            ),
+        ] {
+            let nas = simulated_nas(&["a/x.bin"]);
+            let client = MockOperations {
+                rename_error: Some(error),
+                ..with_nas(&nas)
+            };
+            let plan = moves_plan(vec![move_action(
+                "a/x.bin",
+                "b/y.bin",
+                two_steps("b", "x.bin", "y.bin"),
+                false,
+            )]);
+            let (report, _) = run_moves(&client, &plan).unwrap();
+            assert_eq!(report.moved + report.uploaded, 0);
+            assert_eq!(named(&report.deferred), [("b/y.bin", reason)]);
+            assert_eq!(nas_paths(&nas), ["/share/root/b/x.bin"]);
+        }
+
+        // The session is the run's problem.
+        let client = MockOperations {
+            rename_error: Some(|| api_error(119)),
+            ..with_nas(&simulated_nas(&["a/x.bin"]))
+        };
+        let plan = moves_plan(vec![move_action(
+            "a/x.bin",
+            "b/y.bin",
+            two_steps("b", "x.bin", "y.bin"),
+            false,
+        )]);
+        assert!(run_moves(&client, &plan).is_err());
+    }
+
+    /// A same-folder Rename DSM refuses before anything moved falls back to an upload; a refusal
+    /// of the name itself is that path's lasting deferral, counted by the breaker.
+    #[test]
+    fn a_same_folder_rename_dsm_refuses_falls_back_or_is_named() {
+        for (error, cause) in [
+            (
+                (|| api_error(408)) as fn() -> Error,
+                crate::plan::MoveFallbackCause::MoveFailed,
+            ),
+            (
+                || Error::UnsafeRemotePath {
+                    path: "/share/root/a/old.txt".to_owned(),
+                    reason: "comma".to_owned(),
+                },
+                crate::plan::MoveFallbackCause::CommaAmbiguous,
+            ),
+        ] {
+            let client = MockOperations {
+                rename_error: Some(error),
+                ..with_nas(&simulated_nas(&["a/old.txt"]))
+            };
+            let plan = moves_plan(vec![move_action(
+                "a/old.txt",
+                "a/new.txt",
+                rename_step("new.txt"),
+                false,
+            )]);
+            let (report, _) = run_moves(&client, &plan).unwrap();
+            assert_eq!(fallbacks(&report), [("a/new.txt", cause)]);
+        }
+        let client = MockOperations {
+            rename_error: Some(|| refused(418)),
+            ..with_nas(&simulated_nas(&["a/old.txt"]))
+        };
+        let plan = moves_plan(vec![move_action(
+            "a/old.txt",
+            "a/new.txt",
+            rename_step("new.txt"),
+            false,
+        )]);
+        let (report, _) = run_moves(&client, &plan).unwrap();
+        assert_eq!(
+            named(&report.deferred),
+            [("a/new.txt", DeferReason::RemoteRefused)]
+        );
+    }
+
+    /// Under a mirror, the folder holding a source whose move fell back is kept as holding it, not
+    /// deferred as found changed: the next mirror run deletes both.
+    #[test]
+    fn a_mirror_keeps_the_folder_of_a_source_whose_move_fell_back() {
+        let nas = simulated_nas(&["old/a.bin"]);
+        let client = MockOperations {
+            fail_live_snapshot_path: Some("/share/root/old/a.bin".to_owned()),
+            ..with_nas(&nas)
+        };
+        let mut plan = moves_plan(vec![move_action(
+            "old/a.bin",
+            "new/a.bin",
+            move_step("new"),
+            true,
+        )]);
+        plan.post_deletes.push(DeleteAction {
+            relative: "old".to_owned(),
+            local_relative: "old".to_owned(),
+            remote_path: "/share/root/old".to_owned(),
+            kind: EntryKind::Directory,
+            type_conflict: false,
+            snapshot: RemoteSnapshot {
+                kind: EntryKind::Directory,
+                size: 0,
+                mtime_seconds: 1,
+                content_md5: None,
+                require_mtime: false,
+            },
+            destination_guard: None,
+        });
+        let (report, events) = run_moves(&client, &plan).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.deletes_skipped, 1);
+        assert!(report.deferred.is_empty(), "{:?}", report.deferred);
+        assert_eq!(report.move_sources_kept, ["old/a.bin"]);
+        assert!(events.contains(&ExecutionEvent::RemoteExtraDeleteSkipped {
+            remote_path: "/share/root/old".to_owned(),
+            relative: "old".to_owned(),
+            reason: DeleteKeptReason::KeptDescendant,
+        }));
+    }
+
+    /// A new file that cannot be opened is deferred before anything moves.
+    #[test]
+    fn an_unreadable_new_file_is_deferred_before_anything_moves() {
+        let nas = simulated_nas(&["a/old.txt"]);
+        let client = VanishingPreflight(with_nas(&nas));
+        let plan = moves_plan(vec![move_action(
+            "a/old.txt",
+            "vanished.txt",
+            move_step("x"),
+            false,
+        )]);
+        let (report, _) = run_moves(&client, &plan).unwrap();
+        assert_eq!(report.moved + report.uploaded, 0);
+        assert_eq!(
+            named(&report.deferred),
+            [("vanished.txt", DeferReason::SourceVanished)]
+        );
+        assert_eq!(nas_paths(&nas), ["/share/root/a/old.txt"]);
+    }
+
+    /// Atomic deposit without Rename writes nothing, moves included, each named.
+    #[test]
+    fn a_dsm_without_rename_under_atomic_deposit_moves_nothing() {
+        let plan = moves_plan(vec![move_action(
+            "a/old.txt",
+            "a/new.txt",
+            rename_step("new.txt"),
+            false,
+        )]);
+        let mut deferrals = DeferralIndex::default();
+        let mut report = ExecutionReport::default();
+        defer_whole_plan(&plan, &mut report, &mut deferrals, &mut |_| {});
+        assert_eq!(
+            named(&report.deferred),
+            [("a/new.txt", DeferReason::DepositNotAtomicUnavailable)]
+        );
+    }
+
+    /// A move whose new file was deferred is not made; its source, and the folder holding it, are
+    /// kept by name rather than found non-empty.
+    #[test]
+    fn a_deferred_new_file_takes_its_move_with_it_and_names_its_source() {
+        let mut plan = moves_plan(vec![move_action(
+            "old/a.bin",
+            "new/a.bin",
+            move_step("new"),
+            true,
+        )]);
+        plan.post_deletes.push(DeleteAction {
+            relative: "old".to_owned(),
+            local_relative: "old".to_owned(),
+            remote_path: "/share/root/old".to_owned(),
+            kind: EntryKind::Directory,
+            type_conflict: false,
+            snapshot: file_snapshot(1, None),
+            destination_guard: None,
+        });
+        let withheld = remove_deferred_from_plan(
+            &mut plan,
+            &DeferralIndex::from_records(&[DeferredPath {
+                relative: "new/a.bin".to_owned(),
+                reason: DeferReason::SourceChanged,
+                detail: "changed".to_owned(),
+            }]),
+        );
+        assert!(plan.moves.is_empty());
+        assert!(plan.post_deletes.is_empty());
+        assert_eq!(
+            named(&withheld),
+            [
+                ("old/a.bin", DeferReason::SourceChanged),
+                ("old", DeferReason::SourceChanged)
+            ]
+        );
+    }
+
+    /// N1: a move whose source could address another entry through a comma is uploaded instead,
+    /// named `comma-ambiguous`; a mirror keeps the source for its next run.
+    #[test]
+    fn a_move_with_an_ambiguous_comma_is_uploaded_instead_and_named() {
+        let mut plan = moves_plan(vec![
+            move_action("a,b/x.bin", "c/x.bin", move_step("c"), true),
+            move_action(
+                "d/x.bin",
+                "e/y.bin",
+                two_steps("e", "x,1.bin", "y.bin"),
+                false,
+            ),
+            move_action("f/x.bin", "f/y.bin", rename_step("y.bin"), false),
+        ]);
+        plan.moves[1].steps = crate::plan::MoveSteps::MoveThenRename {
+            destination_folder: "/share/root/e".to_owned(),
+            intermediate: "/share/root/e,1/x.bin".to_owned(),
+            new_name: "y.bin".to_owned(),
+        };
+        let lookup = KnownEntries {
+            existing: vec!["/share/root/a", "/share/root/e"],
+            ..KnownEntries::default()
+        };
+        let remote = RemoteInventory {
+            root_exists: true,
+            entries: BTreeMap::new(),
+        };
+        let deferred = withhold_comma_ambiguous_mutations(&lookup, &mut plan, &remote).unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(
+            plan.moves
+                .iter()
+                .map(|action| action.to_relative.as_str())
+                .collect::<Vec<_>>(),
+            ["f/y.bin"]
+        );
+        assert_eq!(
+            plan.uploads
+                .iter()
+                .map(|action| action.local.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["c/x.bin", "e/y.bin"]
+        );
+        assert_eq!(plan.upload_bytes, 2);
+        assert_eq!(
+            plan.move_fallbacks
+                .iter()
+                .map(|fallback| (fallback.relative.as_str(), fallback.cause))
+                .collect::<Vec<_>>(),
+            [
+                ("c/x.bin", crate::plan::MoveFallbackCause::CommaAmbiguous),
+                ("e/y.bin", crate::plan::MoveFallbackCause::CommaAmbiguous)
+            ]
+        );
+        assert_eq!(
+            plan.move_sources_kept
+                .iter()
+                .map(|source| source.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["a,b/x.bin"]
+        );
+    }
+
+    /// Reconciliation: a move source a mirror run kept, and the folder holding it, are named and
+    /// excused; a move the run made that the NAS does not show is pending, by name.
+    #[test]
+    fn reconciliation_excuses_a_kept_move_source_and_names_a_move_that_did_not_take() {
+        let scans = Scans::of_tree(&[local("new/a.bin")]);
+        let executed = moves_plan(vec![move_action(
+            "old/a.bin",
+            "new/a.bin",
+            move_step("new"),
+            true,
+        )]);
+        let mut kept = moves_plan(Vec::new());
+        for relative in ["old/a.bin", "old"] {
+            kept.post_deletes.push(DeleteAction {
+                relative: relative.to_owned(),
+                local_relative: relative.to_owned(),
+                remote_path: format!("/share/root/{relative}"),
+                kind: EntryKind::File,
+                type_conflict: false,
+                snapshot: file_snapshot(1, None),
+                destination_guard: None,
+            });
+        }
+        assert!(
+            scans
+                .verdict(&executed, &kept, &DeferralIndex::default())
+                .is_ok()
+        );
+
+        let not_taken = moves_plan(vec![move_action(
+            "old/a.bin",
+            "new/a.bin",
+            move_step("new"),
+            true,
+        )]);
+        assert_eq!(
+            scans
+                .verdict(&executed, &not_taken, &DeferralIndex::default())
+                .unwrap_err(),
+            [("move", "new/a.bin".to_owned(), CAUSE_WRITE_NOT_TAKEN)]
+        );
+        // Deferred by name: excused.
+        assert!(
+            scans
+                .verdict(
+                    &executed,
+                    &not_taken,
+                    &DeferralIndex::from_records(&[DeferredPath {
+                        relative: "new/a.bin".to_owned(),
+                        reason: DeferReason::RemoteChanged,
+                        detail: String::new(),
+                    }])
+                )
+                .is_ok()
+        );
+    }
+
+    /// Wraps the mock so the destination of a CopyMove holds an entry after the task fails.
+    #[derive(Clone)]
+    struct MoveDuringTask {
+        inner: MockOperations,
+        appear: String,
+    }
+
+    delegate_operations!(MoveDuringTask, inner, {
+        fn preflight_upload_readable(&self, local: &LocalEntry) -> Result<()> {
+            self.inner.preflight_upload_readable(local)
+        }
+
+        fn delete_non_recursive(&self, root: &RemoteRoot, remote_path: &str) -> Result<()> {
+            self.inner.delete_non_recursive(root, remote_path)
+        }
+
+        fn copy_file_verified(
+            &self,
+            root: &RemoteRoot,
+            action: &crate::plan::CopyAction,
+            cancellation: &CancellationToken,
+        ) -> Result<()> {
+            self.inner.copy_file_verified(root, action, cancellation)
+        }
+
+        fn remote_path_states(&self, remote_paths: &[String]) -> Result<Vec<RemotePathState>> {
+            // Read after the task: the failed move left something at its destination.
+            if self
+                .inner
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.starts_with("move:"))
+            {
+                self.inner
+                    .nas
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .insert(self.appear.clone(), (1, 1));
+            }
+            remote_paths
+                .iter()
+                .map(|remote_path| self.inner.remote_path_state(remote_path))
+                .collect()
+        }
+    });
 }

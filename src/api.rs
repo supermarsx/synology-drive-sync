@@ -1964,6 +1964,22 @@ impl ApiClient {
         self.validate_api("SYNO.FileStation.CopyMove", 3).is_ok()
     }
 
+    /// File Station's server-side MD5 of the selected files, returning each file it could not
+    /// produce one for instead of failing on the first. MD5 only: nothing is downloaded.
+    pub fn populate_remote_content_md5_deferring(
+        &self,
+        inventory: &mut RemoteInventory,
+        selected_relative_paths: &BTreeSet<String>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Error)>> {
+        self.populate_remote_content_md5_with(
+            inventory,
+            selected_relative_paths,
+            DigestFailure::DeferFile,
+            cancellation,
+        )
+    }
+
     pub fn populate_remote_content_md5(
         &self,
         inventory: &mut RemoteInventory,
@@ -2492,6 +2508,67 @@ impl ApiClient {
         if self.comma_ambiguity(source_path)?.is_some() {
             return Err(Error::ServerCopyNotStarted);
         }
+        self.copy_move_task(
+            source_path,
+            destination_parent,
+            destination_path,
+            false,
+            cancellation,
+        )?;
+        self.verify_remote_content(destination_path, expected_size, expected, cancellation)
+    }
+
+    /// Move a file into another folder, keeping its name, with File Station CopyMove
+    /// (`remove_src`): a local move carried on the NAS instead of an upload.
+    ///
+    /// No `overwrite`: an existing entry at the destination refuses the move. The bytes are not
+    /// read back: none crossed the wire, the caller proved them equal by File Station's MD5 before
+    /// asking, and its own `getinfo` of both ends settles the outcome. A task that never started is
+    /// [`Error::ServerCopyNotStarted`] and one DSM reports failed is [`Error::ServerCopyFailed`], as
+    /// for a copy, so the caller can fall back to an upload while nothing has moved.
+    pub fn move_file(
+        &self,
+        root: &RemoteRoot,
+        source_path: &str,
+        destination_folder: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        self.validate_api("SYNO.FileStation.CopyMove", 3)
+            .map_err(copy_start_error)?;
+        validate_mutation_target(root, source_path)?;
+        let (source_parent, source_name) = parent_and_name(source_path)?;
+        let destination_path = format!("{destination_folder}/{source_name}");
+        validate_mutation_target(root, &destination_path)?;
+        if source_parent == destination_folder {
+            return Err(Error::Message(
+                "a server-side move requires a different folder; a rename carries the same folder"
+                    .to_owned(),
+            ));
+        }
+        // A move of the wrong source would destroy its name: no task is started, and the
+        // caller's verified upload carries the file instead.
+        if self.comma_ambiguity(source_path)?.is_some() {
+            return Err(Error::ServerCopyNotStarted);
+        }
+        self.copy_move_task(
+            source_path,
+            destination_folder,
+            &destination_path,
+            true,
+            cancellation,
+        )
+    }
+
+    /// One CopyMove task, started once and polled until DSM reports it finished. `remove_src`
+    /// makes it a move.
+    fn copy_move_task(
+        &self,
+        source_path: &str,
+        destination_parent: &str,
+        destination_path: &str,
+        remove_source: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
         cancellation.check()?;
         let deadline = Instant::now()
             .checked_add(self.operation_timeout)
@@ -2507,7 +2584,7 @@ impl ApiClient {
             vec![
                 pair("path", json_array([source_path])?),
                 pair("dest_folder_path", json_string(destination_parent)?),
-                pair("remove_src", "false"),
+                pair("remove_src", if remove_source { "true" } else { "false" }),
                 pair("accurate_progress", "false"),
             ],
             self.control_timeout,
@@ -2530,7 +2607,11 @@ impl ApiClient {
             if Instant::now() >= deadline {
                 self.stop_task("SYNO.FileStation.CopyMove", 3, &task.taskid);
                 return Err(Error::OperationTimedOut {
-                    operation: "server-side file copy",
+                    operation: if remove_source {
+                        "server-side file move"
+                    } else {
+                        "server-side file copy"
+                    },
                 });
             }
             let request_timeout = self
@@ -2591,8 +2672,7 @@ impl ApiClient {
             }
             poll_interval = next_copy_poll_interval(poll_interval);
         }
-
-        self.verify_remote_content(destination_path, expected_size, expected, cancellation)
+        Ok(())
     }
 
     /// Stop an abandoned server-side task, counting it when the stop cannot be confirmed.
@@ -2894,23 +2974,23 @@ impl ApiClient {
     /// derived from an inventory that may be hours old, and `Upload` with `overwrite=true` replaces
     /// whatever is there now without asking. Retried like any idempotent read.
     pub fn remote_path_state(&self, remote_path: &str) -> Result<RemotePathState> {
-        let item = match self.get_info(remote_path) {
-            Ok(item) => item,
-            Err(error) if error.api_code() == Some(408) => return Ok(RemotePathState::Absent),
-            Err(error) => return Err(error),
-        };
-        if item.isdir {
-            return Ok(RemotePathState::Directory);
+        path_state_of(self.get_info(remote_path))
+    }
+
+    /// [`Self::remote_path_state`] of several paths, in one multi-path `getinfo` where DSM takes
+    /// one (a move's source and destination), in their order.
+    pub fn remote_path_states(&self, remote_paths: &[String]) -> Result<Vec<RemotePathState>> {
+        let mut states = self
+            .get_info_many(remote_paths)?
+            .into_iter()
+            .map(path_state_of)
+            .collect::<Result<Vec<_>>>()?;
+        // The serial form stops after the first path it could not read, an absent one included:
+        // the rest are asked one by one.
+        for remote_path in remote_paths.iter().skip(states.len()) {
+            states.push(self.remote_path_state(remote_path)?);
         }
-        let additional = item.additional.unwrap_or_default();
-        let size = additional.size.ok_or_else(|| Error::InvalidResponse {
-            operation: "SYNO.FileStation.List.getinfo".to_owned(),
-            message: "file information contained no byte size".to_owned(),
-        })?;
-        Ok(RemotePathState::File {
-            size,
-            mtime_seconds: additional.time.as_ref().and_then(|time| time.mtime),
-        })
+        Ok(states)
     }
 
     /// The post-condition of an upload, taken from exactly one `getinfo`.
@@ -9637,6 +9717,27 @@ fn retryable(error: &Error) -> bool {
         Error::Api { code, .. } => matches!(*code, 109..=111 | 117..=118 | 402),
         _ => false,
     }
+}
+
+/// What one `getinfo` answer says occupies its path: 408 is nothing.
+fn path_state_of(answer: Result<RemoteItem>) -> Result<RemotePathState> {
+    let item = match answer {
+        Ok(item) => item,
+        Err(error) if error.api_code() == Some(408) => return Ok(RemotePathState::Absent),
+        Err(error) => return Err(error),
+    };
+    if item.isdir {
+        return Ok(RemotePathState::Directory);
+    }
+    let additional = item.additional.unwrap_or_default();
+    let size = additional.size.ok_or_else(|| Error::InvalidResponse {
+        operation: "SYNO.FileStation.List.getinfo".to_owned(),
+        message: "file information contained no byte size".to_owned(),
+    })?;
+    Ok(RemotePathState::File {
+        size,
+        mtime_seconds: additional.time.as_ref().and_then(|time| time.mtime),
+    })
 }
 
 fn copy_start_error(error: Error) -> Error {

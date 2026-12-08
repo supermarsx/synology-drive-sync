@@ -394,6 +394,7 @@ fn two_edits_in_two_folders_run_as_two_shallow_scopes_with_two_canaries() {
             request.operation().as_str(),
             "SYNO.FileStation.Upload.upload"
                 | "SYNO.FileStation.CopyMove.start"
+                | "SYNO.FileStation.Rename.rename"
                 | "SYNO.FileStation.Delete.start"
                 | "SYNO.FileStation.CreateFolder.create"
         ) {

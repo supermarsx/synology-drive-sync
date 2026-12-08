@@ -711,7 +711,8 @@ fn a_copy_dsm_fails_with_an_envelope_code_is_uploaded_instead_and_not_stopped() 
         "uploaded via the fallback: {}",
         describe(&output)
     );
-    assert_eq!(document["result"]["recovered"]["server_copy_fallbacks"], 1);
+    // The renamed file is a move now; its CopyMove failing so falls back to an upload.
+    assert_eq!(document["result"]["move_fallbacks"], 1);
     assert!(
         !document["result"]["deferred"]
             .as_array()

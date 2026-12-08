@@ -392,6 +392,10 @@ impl TouchedPaths {
             touched.insert(&action.to_relative);
             touched.insert(&action.from_relative);
         }
+        for action in &plan.moves {
+            touched.insert(&action.to_relative);
+            touched.insert(&action.from_relative);
+        }
         for action in &plan.creates {
             touched.insert(&action.relative);
         }
