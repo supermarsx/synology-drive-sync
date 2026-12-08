@@ -32,6 +32,14 @@ lists its own commits.
   `PlanSummary` gains `moves()`, `move_fallbacks()` and `moves_declined()`, `ExecutionSummary` gains
   `moved()`, `move_fallbacks()` and `move_sources_kept()`. The SDK keeps no verified-pair index, so it
   moves a file only for a run that deletes.
+- **A removal in a realtime routine without deletion rides along with the next run.** It still
+  starts no run on its own, but its folder joins the scope of the next run that a create, a change
+  or a move makes due, so a tool that copies a file and deletes the original lets that run see the
+  old name and carry the move. More folders than the scope cap (1024) make that run read the whole
+  tree, logged as `routine_riders_overflow`.
+- **The observability schema accepts every change reason the core writes.** `forced`,
+  `local-digest-unavailable` and `remote-digest-unavailable` were written on plans and results but
+  refused by a strict validator of `docs/observability.schema.json`.
 - **File uploads are crash-atomic** (`deposit = "atomic"`, the default). Each file is uploaded to
   a temporary `~sdsync-part-` name in its own folder, verified there (length, modification time and
   File Station's MD5) and only then renamed to its final name, so a crash, `kill -9`, power loss or
