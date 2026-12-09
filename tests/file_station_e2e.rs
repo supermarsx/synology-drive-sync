@@ -3794,7 +3794,10 @@ fn under_no_delete_an_archive_or_a_fresh_copy_is_never_renamed_away() {
     // The archive stays on the NAS; this run forgets the local copy's record.
     indexed.sync("/team/mva");
     indexed.write("todo.txt", b"the same template");
-    fs::copy(indexed.path("template.txt"), indexed.path("fresh.txt")).expect("copy, fresh time");
+    // macOS fs::copy can preserve the original modification time. Write the same bytes to
+    // a new file to model a fresh copy on every platform.
+    let template = fs::read(indexed.path("template.txt")).expect("read template");
+    indexed.write("fresh.txt", &template);
     fs::remove_file(indexed.path("template.txt")).expect("delete the template");
 
     let third = indexed.sync("/team/mva");
