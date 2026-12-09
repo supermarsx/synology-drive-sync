@@ -71,7 +71,7 @@ bytes = "1.12.2"
 http-body = "1.1.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rpassword = "7.5.5"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.11.1"
 subtle = "2.6.1"

@@ -29,7 +29,7 @@ name = "sdsync"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Published after the root crate, at exactly the version it was stamped with; the path keeps
 # workspace builds on the checkout.

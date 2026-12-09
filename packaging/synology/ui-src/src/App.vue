@@ -1887,7 +1887,7 @@ const ABOUT_RUST_DEPENDENCIES = Object.freeze([
   { name: "reqwest", pin: "0.13.5", scope: "All platforms", url: "https://crates.io/crates/reqwest" },
   { name: "rustls", pin: "0.23.46", scope: "All platforms", url: "https://crates.io/crates/rustls" },
   { name: "rpassword", pin: "7.5.5", scope: "All platforms", url: "https://crates.io/crates/rpassword" },
-  { name: "serde", pin: "1.0.229", scope: "All platforms", url: "https://crates.io/crates/serde" },
+  { name: "serde", pin: "1.0.230", scope: "All platforms", url: "https://crates.io/crates/serde" },
   { name: "serde_json", pin: "1.0.157", scope: "All platforms", url: "https://crates.io/crates/serde_json" },
   { name: "sha2", pin: "0.11.1", scope: "All platforms", url: "https://crates.io/crates/sha2" },
   { name: "subtle", pin: "2.6.1", scope: "All platforms", url: "https://crates.io/crates/subtle" },
