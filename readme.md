@@ -8,6 +8,7 @@
 [![MSRV](https://img.shields.io/badge/rust-1.100%2B-orange?style=flat-square)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20DSM%207-blue?style=flat-square)](https://supermarsx.github.io/synology-drive-sync/installation.html)
 [![Try the DSM dashboard and console demo](https://img.shields.io/badge/Try%20the%20interactive%20demo-16735f?style=flat-square)](https://supermarsx.github.io/synology-drive-sync/demo/)
+[![Windows packages](https://img.shields.io/badge/Chocolatey-project%20feed-247caa?style=flat-square)](https://supermarsx.github.io/synology-drive-sync/package-feed/)
 
 `synology-drive-sync` is a finite, one-way **file deposit**. It scans a folder, uploads what is
 missing or changed to a File Station path on your NAS with an ordinary DSM account, verifies the

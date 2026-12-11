@@ -168,6 +168,30 @@ The script does not modify `PATH`. It reports when the chosen directory is absen
 
 ### Windows
 
+#### Project-owned Chocolatey feed (x64 and ARM64)
+
+With Chocolatey 2.0+ installed, open an elevated PowerShell. Add this project’s
+own source, then install or upgrade the CLI:
+
+```powershell
+$feed = 'https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/index.json'
+choco source add --name=mariana-synology --source=$feed
+choco install mariana.synologydrivesync --source=$feed
+choco upgrade mariana.synologydrivesync --source=$feed
+```
+
+[Browse the feed](package-feed/index.html). It uses the two published Windows
+ZIPs, pins each to its GitHub release SHA-256, and refreshes after releases and
+on a schedule. It does not configure a sync job, store credentials, or connect
+to your NAS. This is not a Chocolatey Community listing.
+
+The repository also includes a tested WinGet REST adapter under
+`packaging/feed/`. It requires an HTTPS Worker deployment to handle WinGet’s
+search requests. The static Pages URL is not a WinGet source, and no public
+WinGet endpoint is advertised until a deployed one is verified.
+
+#### Standalone PowerShell installer
+
 ```powershell
 Invoke-WebRequest `
   -Uri 'https://github.com/supermarsx/synology-drive-sync/releases/latest/download/install.ps1' `

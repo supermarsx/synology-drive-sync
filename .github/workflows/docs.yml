@@ -4,28 +4,108 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_run:
+    workflows: ['Calendar release']
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '37 */4 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: documentation-${{ github.ref }}
-  cancel-in-progress: true
+  group: documentation-${{ github.ref }}${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   MDBOOK_VERSION: 0.5.4
 
 jobs:
+  package-feed:
+    if: >-
+      github.repository == 'supermarsx/synology-drive-sync' &&
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.head_branch == 'main'))
+    name: Build project-owned Chocolatey feed
+    runs-on: windows-2025
+    timeout-minutes: 18
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: packaging/feed
+      - uses: actions/setup-dotnet@9a946fdbd5fb07b82b2f5a4466058b876ab72bb2 # v5.3.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Collect stable package assets by GitHub digest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m unittest discover -s packaging/feed -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { throw 'Package generation tests failed.' }
+          python packaging/feed/collect.py --out package-feed
+          if ($LASTEXITCODE -ne 0) { throw 'Release catalog generation failed.' }
+          python packaging/feed/generate_chocolatey.py package-feed/catalog.json choco-src
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey source generation failed.' }
+      - name: Pack and index the Chocolatey package
+        id: pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = (New-Item -ItemType Directory -Force choco-nupkg).FullName
+          $inputs = @(Get-ChildItem choco-src -Filter '*.nuspec' -File -Recurse)
+          if ($inputs.Count -ne 1) { throw 'Expected exactly one Synology package input.' }
+          choco pack $inputs[0].FullName --outputdirectory $packages
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey could not pack Synology Drive Sync.' }
+          $artifacts = @(Get-ChildItem $packages -Filter '*.nupkg' -File)
+          if ($artifacts.Count -ne 1) { throw 'Expected one packed Chocolatey file.' }
+          $identity = [Regex]::Match($artifacts[0].BaseName, '^mariana[.]synologydrivesync[.]([0-9]+[.][0-9]+[.][0-9]+)$')
+          if (-not $identity.Success) { throw 'Unexpected Chocolatey package identity.' }
+          $found = $identity.Groups[1].Value
+          "version=$found" >> $env:GITHUB_OUTPUT
+          $tool = Join-Path $env:RUNNER_TEMP 'sleet'
+          dotnet tool install Sleet --version 8.0.0 --tool-path $tool --source https://api.nuget.org/v3/index.json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned NuGet feed generator.' }
+          $cfg = Join-Path $env:RUNNER_TEMP 'synology-sleet.json'
+          @{ sources = @(@{
+            name = 'mariana-synology'; type = 'local'
+            path = Join-Path $PWD 'package-feed/chocolatey'
+            baseURI = 'https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/'
+          }) } | ConvertTo-Json -Depth 5 | Set-Content -Path $cfg -Encoding utf8
+          & (Join-Path $tool 'sleet.exe') push $packages -c $cfg -s mariana-synology
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path package-feed/chocolatey/index.json)) {
+            throw 'Could not build the static NuGet v3 feed.'
+          }
+          Copy-Item $packages package-feed/nupkg -Recurse
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-package-feed
+          path: package-feed/
+          if-no-files-found: error
+
   build:
     name: Build and validate documentation
+    needs: package-feed
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'pull_request' || needs.package-feed.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26.13.1
@@ -108,6 +188,21 @@ jobs:
           test -s target/site/demo/dsm/dist/SynologyDriveSync.js
           test -s target/site/demo/dsm/icon.svg
 
+      - name: Check WinGet source adapter
+        run: node --test packaging/feed/worker.test.mjs
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: windows-package-feed
+          path: target/site/package-feed
+
+      - name: Stage package-feed placeholder for PR link checking
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p target/site/package-feed
+          printf '<!doctype html><title>Package feed is generated on main</title>' > target/site/package-feed/index.html
+
       - name: Check generated local links and fragments
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
@@ -125,7 +220,7 @@ jobs:
       - name: Upload GitHub Pages artifact
         if: >-
           github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: target/site
@@ -134,7 +229,7 @@ jobs:
     name: Deploy documentation to GitHub Pages
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -151,3 +246,36 @@ jobs:
       - id: deployment
         name: Deploy GitHub Pages artifact
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  verify-package-feed:
+    needs: [package-feed, deploy]
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Verify the public NuGet index and Chocolatey search
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ needs.package-feed.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://supermarsx.github.io/synology-drive-sync/package-feed'
+          $source = "$base/chocolatey/index.json"
+          $id = 'mariana.synologydrivesync'
+          $expected = "$id|$env:PACKAGE_VERSION"
+          for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            try {
+              $index = Invoke-RestMethod $source
+              $catalog = Invoke-RestMethod "$base/catalog.json"
+              if (-not $index.resources -or @($catalog.packages).Count -ne 1) {
+                throw 'Missing feed resources or unexpected catalog.'
+              }
+              $found = choco search $id --exact --all-versions --source $source --limit-output --ignore-http-cache
+              if ($LASTEXITCODE -ne 0 -or $expected -notin $found) {
+                throw "Chocolatey did not find $expected."
+              }
+              exit 0
+            } catch {
+              if ($attempt -eq 5) { throw }
+              Start-Sleep -Seconds 15
+            }
+          }
