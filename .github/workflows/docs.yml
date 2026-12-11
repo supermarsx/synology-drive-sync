@@ -93,6 +93,21 @@ jobs:
             exit 1
           fi
 
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: packaging/synology/ui-src/package.json
+      - name: Build the real DSM AppWindow for the demo
+        working-directory: packaging/synology/ui-src
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run build
+      - name: Stage and check the dashboard and CLI demos
+        run: |
+          python3 scripts/demo/build.py
+          node --test tests/console-demo.test.mjs
+          test -s target/site/demo/dsm/dist/SynologyDriveSync.js
+          test -s target/site/demo/dsm/icon.svg
+
       - name: Check generated local links and fragments
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:

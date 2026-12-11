@@ -16,6 +16,7 @@
   <p class="hero-links">
     <a class="hero-link hero-link-primary" href="getting-started/quick-start.html">Quick start</a>
     <a class="hero-link" href="installation.html">Install</a>
+    <a class="hero-link" href="demo/index.html">Try the interactive demo</a>
     <a class="hero-link" href="synology-package.html">DSM package</a>
     <a class="hero-link" href="reference/cli.html">CLI reference</a>
     <a class="hero-link" href="operations/troubleshooting.html">Troubleshooting</a>

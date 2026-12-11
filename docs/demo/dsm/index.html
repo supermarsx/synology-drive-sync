@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Synology Drive Sync · DSM dashboard demo</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./dist/style.css">
+  <link rel="stylesheet" href="./window.css">
+</head>
+<body>
+  <aside class="notice"><strong>DSM dashboard demo</strong><span>Real AppWindow, fictional data, read-only.</span><a href="../index.html">Open the console simulation</a></aside>
+  <main id="app"><div id="mount"></div></main>
+  <script src="./vue.js"></script>
+  <script src="./dsm-stubs.js"></script>
+  <script src="./snapshot.js"></script>
+  <script src="./sandbox.js"></script>
+  <script src="./dist/SynologyDriveSync.js"></script>
+  <script src="./boot.js"></script>
+</body>
+</html>

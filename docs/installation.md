@@ -1,5 +1,9 @@
 # Installation and deployment
 
+Try the [interactive deployment demo](demo/index.html) first. It includes a console simulation
+using output captured from the real CLI and a read-only preview of the DSM package's AppWindow.
+Neither connects to a NAS or needs credentials.
+
 Release installers are the shortest path to a native workstation binary; use the architecture-specific
 SPK when the source is on a Synology NAS. Containers and scheduler examples are finite one-shot
 jobs: each invocation scans, plans, applies the requested operations, logs out of File Station, and

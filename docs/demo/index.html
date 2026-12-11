@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="Try a one-way Synology Drive Sync deposit in an interactive console or explore the real DSM dashboard with sample data.">
+  <title>Try Synology Drive Sync</title>
+  <link rel="icon" href="../theme/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./demo.css">
+  <script type="module" src="./console.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="../index.html"><img src="../theme/logo.svg" width="32" height="32" alt=""> synology-drive-sync</a>
+    <nav aria-label="Demo navigation"><a href="../installation.html">Deploy</a><a href="./dsm/index.html">DSM dashboard</a></nav>
+  </header>
+  <main>
+    <div class="hero">
+      <p class="kicker"><span></span> INTERACTIVE SANDBOX</p>
+      <h1>Plan a deposit.<br><em>Then run it.</em></h1>
+      <p>Try a one-way deposit from a local folder to File Station. The console uses output captured from the real CLI against a mock NAS. Nothing runs on your machine, and no files leave this page.</p>
+    </div>
+    <section class="workbench" aria-label="Interactive console">
+      <div class="terminal">
+        <header class="termbar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><strong>Deposit console</strong><span>Profile: documents</span></header>
+        <div class="transcript" id="output" role="log" aria-live="polite" tabindex="0"></div>
+        <form id="command-form">
+          <label for="command" aria-label="Demo command">$</label>
+          <input id="command" name="command" autocomplete="off" spellcheck="false" maxlength="160" placeholder="synology-drive-sync plan --profile documents">
+          <button type="submit">Run</button>
+        </form>
+        <div class="commands" aria-label="Suggested commands">
+          <button type="button" data-command="synology-drive-sync plan --profile documents">Plan</button>
+          <button type="button" data-command="synology-drive-sync sync --profile documents">Sync</button>
+          <button type="button" data-command="synology-drive-sync plan --profile documents --exit-code">Plan with exit code</button>
+          <button type="button" data-command="reset">Reset</button>
+        </div>
+      </div>
+      <aside class="state" aria-label="Simulated deposit state">
+        <p class="kicker">ONE WAY</p>
+        <div><strong>Source</strong><code>./documents</code><span>Read-only, 5 files</span></div>
+        <div><strong>File Station destination</strong><code>/home/Backup/documents</code><span id="remote-count">2 of 5 files present</span></div>
+        <p class="outcome" id="outcome" role="status">Three uploads pending</p>
+      </aside>
+    </section>
+    <section class="dashboard">
+      <div><p class="kicker">DSM APPWINDOW</p><h2>Prefer a dashboard?</h2><p>Open the actual DSM package frontend with sample profiles, routines and outcomes. This demo is read-only and contains no DSM session or credentials.</p></div>
+      <a class="cta" href="./dsm/index.html">Open the DSM dashboard</a>
+    </section>
+  </main>
+  <footer><a href="../installation.html">Installation &amp; deployment</a><a href="../reference/cli.html">CLI reference</a><a href="https://github.com/supermarsx/synology-drive-sync">Source on GitHub</a></footer>
+</body>
+</html>

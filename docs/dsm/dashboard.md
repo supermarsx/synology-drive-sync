@@ -1,5 +1,9 @@
 # Dashboard and navigation
 
+[Open the real DSM dashboard in the public demo](../demo/dsm/index.html) to browse fictional
+profiles, routines and outcomes without connecting to a NAS.
+
+
 The SPK registers **Synology Drive Sync** as an administrator-only native DSM Vue AppWindow. Package
 Center's **Open** action targets the same application class. It is self-contained inside the SPK:
 the bundle loads no CDN scripts, fonts, images, analytics, or hosted search service.
