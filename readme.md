@@ -4,6 +4,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/supermarsx/synology-drive-sync/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/supermarsx/synology-drive-sync/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/supermarsx/synology-drive-sync?style=flat-square)](https://github.com/supermarsx/synology-drive-sync/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/supermarsx/synology-drive-sync/total?style=flat-square)](https://github.com/supermarsx/synology-drive-sync/releases)
 [![License](https://img.shields.io/github/license/supermarsx/synology-drive-sync?style=flat-square)](license.md)
 [![MSRV](https://img.shields.io/badge/rust-1.100%2B-orange?style=flat-square)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20DSM%207-blue?style=flat-square)](https://supermarsx.github.io/synology-drive-sync/installation.html)
