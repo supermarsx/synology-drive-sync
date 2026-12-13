@@ -57,6 +57,29 @@ test('selection, inclusions, and filters work for native WinGet search', async (
   assert.equal((await f.post({ Query: query('not-a-match') })).status, 204);
 });
 
+test('Synology advertises only the canonical package ID in its WinGet catalog', async () => {
+  const synology = {
+    ...portable,
+    id: 'Supermarsx.SynologyDriveSync',
+    name: 'Synology Drive Sync',
+    publisher: 'supermarsx',
+    version: '26.68',
+    installers: [{
+      architecture: 'x64',
+      url: 'https://github.com/supermarsx/synology-drive-sync/releases/download/26.68/synology-drive-sync-26.68-windows-x86_64.zip',
+      sha256: 'a'.repeat(64), type: 'zip', scope: 'user',
+      nestedFile: 'synology-drive-sync-26.68-windows-x86_64/synology-drive-sync.exe',
+      nestedAlias: 'synology-drive-sync',
+    }],
+  };
+  const f = fixture([synology]);
+  assert.deepEqual(await ids(await f.post({ Query: query('Synology') })), [synology.id]);
+  const manifest = (await (await f.get('/packageManifests/supermarsx.synologydrivesync')).json()).Data;
+  assert.equal(manifest.PackageIdentifier, synology.id);
+  assert.equal(manifest.Versions[0].DefaultLocale.Publisher, 'supermarsx');
+  assert.equal((await f.get('/packageManifests/Mariana.SynologyDriveSync')).status, 204);
+});
+
 test('manifest by ID carries the original MSI digest and exact requested older version', async () => {
   const f = fixture();
   const rsp = await f.get('/api/packageManifests/mariana.spt');

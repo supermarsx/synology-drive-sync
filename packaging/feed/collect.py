@@ -12,7 +12,8 @@ from pathlib import Path
 REPO = "supermarsx/synology-drive-sync"
 GITHUB = f"https://github.com/{REPO}"
 PAGES = "https://supermarsx.github.io/synology-drive-sync/package-feed"
-ID = "Mariana.SynologyDriveSync"
+ID = "Supermarsx.SynologyDriveSync"
+LEGACY_ID = "Mariana.SynologyDriveSync"
 SHA256 = re.compile(r"sha256:([a-f0-9]{64})")
 
 
@@ -52,7 +53,7 @@ def normalize(release):
                            "scope": "user", "nestedFile": f"{stem}/synology-drive-sync.exe",
                            "nestedAlias": "synology-drive-sync"})
     version = match[1]
-    return {"id": ID, "name": "Synology Drive Sync", "publisher": "Mariana",
+    return {"id": ID, "name": "Synology Drive Sync", "publisher": "supermarsx",
             "description": "One-way Synology File Station sync CLI.", "version": version,
             "homepage": GITHUB, "license": "MIT", "licenseUrl": f"{GITHUB}/blob/main/license.md",
             "releaseUrl": f"{GITHUB}/releases/tag/{tag}", "installers": installers}
@@ -69,9 +70,12 @@ a{{color:#1149a5}}pre{{overflow:auto;padding:1rem;background:#edf2f7;border-radi
 <p>Release <a href="{html.escape(package['releaseUrl'], quote=True)}">{html.escape(package['version'])}</a>
 for Windows x64 and ARM64. The CLI ZIPs are pinned to their release SHA-256 digests.</p>
 <h2>Chocolatey 2.0+</h2>
-<pre>choco source add --name=mariana-synology --source={source}
+<pre>choco source add --name=supermarsx-synology --source={source}
 choco install {ID.lower()} --source={source}
 choco upgrade {ID.lower()} --source={source}</pre>
+<p>Already using <code>{LEGACY_ID.lower()}</code>? The old ID still receives upgrades.
+To switch IDs, uninstall the old Chocolatey package first, then install the new one.
+Do not install both: they use the same command. Your sync configuration is separate from the package.</p>
 <p>This is the project’s own feed, not Chocolatey Community. See the <a href="../installation.html">installation guide</a>
 or the <a href="catalog.json">machine-readable catalog</a>.</p></html>"""
 

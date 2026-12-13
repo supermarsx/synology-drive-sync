@@ -175,15 +175,29 @@ own source, then install or upgrade the CLI:
 
 ```powershell
 $feed = 'https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/index.json'
-choco source add --name=mariana-synology --source=$feed
-choco install mariana.synologydrivesync --source=$feed
-choco upgrade mariana.synologydrivesync --source=$feed
+choco source add --name=supermarsx-synology --source=$feed
+choco install supermarsx.synologydrivesync --source=$feed
+choco upgrade supermarsx.synologydrivesync --source=$feed
 ```
 
 [Browse the feed](package-feed/index.html). It uses the two published Windows
 ZIPs, pins each to its GitHub release SHA-256, and refreshes after releases and
 on a schedule. It does not configure a sync job, store credentials, or connect
 to your NAS. This is not a Chocolatey Community listing.
+
+If you installed `mariana.synologydrivesync`, it still receives upgrades from
+the same feed. To change to the new ID, stop any running sync and run:
+
+```powershell
+choco uninstall mariana.synologydrivesync --yes
+choco install supermarsx.synologydrivesync --source=$feed
+synology-drive-sync --version
+```
+
+Don't install both IDs at once: they share one command. Switching IDs replaces
+only the Chocolatey-managed executable and shim, not your sync configuration,
+credentials or NAS data. If a scheduled task points directly into Chocolatey’s
+old package folder, update it to use the new path or the Chocolatey shim.
 
 The repository also includes a tested WinGet REST adapter under
 `packaging/feed/`. It requires an HTTPS Worker deployment to handle WinGet’s

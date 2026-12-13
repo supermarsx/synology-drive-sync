@@ -57,36 +57,70 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release catalog generation failed.' }
           python packaging/feed/generate_chocolatey.py package-feed/catalog.json choco-src
           if ($LASTEXITCODE -ne 0) { throw 'Chocolatey source generation failed.' }
-      - name: Pack and index the Chocolatey package
+      - name: Pack and index the Chocolatey packages
         id: pack
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $packages = (New-Item -ItemType Directory -Force choco-nupkg).FullName
           $inputs = @(Get-ChildItem choco-src -Filter '*.nuspec' -File -Recurse)
-          if ($inputs.Count -ne 1) { throw 'Expected exactly one Synology package input.' }
-          choco pack $inputs[0].FullName --outputdirectory $packages
-          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey could not pack Synology Drive Sync.' }
+          if ($inputs.Count -ne 2) { throw 'Expected canonical and legacy Synology package inputs.' }
+          foreach ($inputFile in $inputs) {
+            choco pack $inputFile.FullName --outputdirectory $packages
+            if ($LASTEXITCODE -ne 0) { throw "Chocolatey could not pack $($inputFile.Name)." }
+          }
           $artifacts = @(Get-ChildItem $packages -Filter '*.nupkg' -File)
-          if ($artifacts.Count -ne 1) { throw 'Expected one packed Chocolatey file.' }
-          $identity = [Regex]::Match($artifacts[0].BaseName, '^mariana[.]synologydrivesync[.]([0-9]+[.][0-9]+[.][0-9]+)$')
-          if (-not $identity.Success) { throw 'Unexpected Chocolatey package identity.' }
-          $found = $identity.Groups[1].Value
+          if ($artifacts.Count -ne 2) { throw 'Expected two packed Chocolatey files.' }
+          $catalog = Get-Content package-feed/catalog.json -Raw | ConvertFrom-Json
+          $entry = @($catalog.packages)[0]
+          if (@($catalog.packages).Count -ne 1 -or $entry.id -cne 'Supermarsx.SynologyDriveSync') {
+            throw 'Unexpected canonical catalog identity.'
+          }
+          $found = $entry.version
+          if ($found -match '^[0-9]+[.][0-9]+$') { $found += '.0' }
+          if ($found -notmatch '^[0-9]+[.][0-9]+[.][0-9]+$') { throw 'Unexpected package version.' }
+          foreach ($id in @('supermarsx.synologydrivesync', 'mariana.synologydrivesync')) {
+            if ("$id.$found.nupkg" -notin $artifacts.Name) { throw "Missing $id at $found." }
+          }
           "version=$found" >> $env:GITHUB_OUTPUT
           $tool = Join-Path $env:RUNNER_TEMP 'sleet'
           dotnet tool install Sleet --version 8.0.0 --tool-path $tool --source https://api.nuget.org/v3/index.json
           if ($LASTEXITCODE -ne 0) { throw 'Could not install pinned NuGet feed generator.' }
           $cfg = Join-Path $env:RUNNER_TEMP 'synology-sleet.json'
           @{ sources = @(@{
-            name = 'mariana-synology'; type = 'local'
+            name = 'supermarsx-synology'; type = 'local'
             path = Join-Path $PWD 'package-feed/chocolatey'
             baseURI = 'https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/'
           }) } | ConvertTo-Json -Depth 5 | Set-Content -Path $cfg -Encoding utf8
-          & (Join-Path $tool 'sleet.exe') push $packages -c $cfg -s mariana-synology
+          & (Join-Path $tool 'sleet.exe') push $packages -c $cfg -s supermarsx-synology
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path package-feed/chocolatey/index.json)) {
             throw 'Could not build the static NuGet v3 feed.'
           }
           Copy-Item $packages package-feed/nupkg -Recurse
+      - name: Smoke test the Chocolatey ID migration on Windows
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (Resolve-Path choco-nupkg).Path
+          $catalog = Get-Content package-feed/catalog.json -Raw | ConvertFrom-Json
+          $shim = Join-Path $env:ChocolateyInstall 'bin/synology-drive-sync.exe'
+          $expected = "synology-drive-sync $($catalog.packages[0].version)"
+          if (Test-Path -LiteralPath $shim) { throw 'Expected a clean runner with no Synology shim.' }
+          # Match the documented order: validate old ID, remove it, install new ID.
+          foreach ($id in @('mariana.synologydrivesync', 'supermarsx.synologydrivesync')) {
+            choco install $id --source $source --version $env:PACKAGE_VERSION --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Could not install $id." }
+            $reported = & $shim --version
+            if ($LASTEXITCODE -ne 0 -or $reported -cne $expected) {
+              throw "Unexpected CLI version for ${id}: $reported"
+            }
+            choco uninstall $id --yes --no-progress
+            if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $shim)) {
+              throw "Could not cleanly uninstall $id and its shim."
+            }
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-package-feed
@@ -260,18 +294,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $base = 'https://supermarsx.github.io/synology-drive-sync/package-feed'
           $source = "$base/chocolatey/index.json"
-          $id = 'mariana.synologydrivesync'
-          $expected = "$id|$env:PACKAGE_VERSION"
           for ($attempt = 0; $attempt -lt 6; $attempt++) {
             try {
               $index = Invoke-RestMethod $source
               $catalog = Invoke-RestMethod "$base/catalog.json"
-              if (-not $index.resources -or @($catalog.packages).Count -ne 1) {
-                throw 'Missing feed resources or unexpected catalog.'
+              if (-not $index.resources -or @($catalog.packages).Count -ne 1 -or
+                  $catalog.packages[0].id -cne 'Supermarsx.SynologyDriveSync') {
+                throw 'Missing feed resources or unexpected canonical catalog.'
               }
-              $found = choco search $id --exact --all-versions --source $source --limit-output --ignore-http-cache
-              if ($LASTEXITCODE -ne 0 -or $expected -notin $found) {
-                throw "Chocolatey did not find $expected."
+              foreach ($id in @('supermarsx.synologydrivesync', 'mariana.synologydrivesync')) {
+                $expected = "$id|$env:PACKAGE_VERSION"
+                $found = choco search $id --exact --all-versions --source $source --limit-output --ignore-http-cache
+                if ($LASTEXITCODE -ne 0 -or $expected -notin $found) {
+                  throw "Chocolatey did not find $expected."
+                }
               }
               exit 0
             } catch {

@@ -17,7 +17,9 @@ def release():
 class SynologyTests(unittest.TestCase):
     def test_exact_published_asset_and_nested_paths(self):
         package = normalize(release())
+        self.assertEqual(ID, "Supermarsx.SynologyDriveSync")
         self.assertEqual(package["id"], ID)
+        self.assertEqual(package["publisher"], "supermarsx")
         self.assertEqual(package["version"], "26.68")
         installers = package["installers"]
         self.assertEqual([x["architecture"] for x in installers], ["x64", "arm64"])
@@ -25,7 +27,11 @@ class SynologyTests(unittest.TestCase):
             "synology-drive-sync-26.68-windows-x86_64/synology-drive-sync.exe",
             "synology-drive-sync-26.68-windows-aarch64/synology-drive-sync.exe",
         ])
-        self.assertIn("https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/index.json", landing(package))
+        page = landing(package)
+        self.assertIn("https://supermarsx.github.io/synology-drive-sync/package-feed/chocolatey/index.json", page)
+        self.assertIn("choco install supermarsx.synologydrivesync", page)
+        self.assertNotIn("choco install mariana.synologydrivesync", page)
+        self.assertIn("The old ID still receives upgrades", page)
 
     def test_rejects_nonstable_or_incomplete_release(self):
         stable = release()

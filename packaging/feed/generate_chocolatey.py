@@ -7,12 +7,15 @@ from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
+from collect import ID, LEGACY_ID
+
 NUSPEC = "http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd"
 ARCHITECTURES = {"x64": "AMD64", "arm64": "ARM64"}
 SAFE_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.()+ -]*")
 SAFE_VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){1,2}")
-SAFE_ID = re.compile(r"mariana\.[a-z0-9]+(?:[.-][a-z0-9]+)*")
+SAFE_ID = re.compile(r"supermarsx\.[a-z0-9]+(?:[.-][a-z0-9]+)*")
+PACKAGE_ID, LEGACY_PACKAGE_ID = ID.lower(), LEGACY_ID.lower()
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 
@@ -85,7 +88,7 @@ if ($sid -in @('S-1-5-18', 'S-1-5-19', 'S-1-5-20') -or $sid -match '^S-1-5-80-')
 """
 
 MSI_INSTALL = r"""
-$msi = Join-Path ([IO.Path]::GetTempPath()) ("mariana-" + [Guid]::NewGuid().ToString("N") + ".msi")
+$msi = Join-Path ([IO.Path]::GetTempPath()) ("supermarsx-" + [Guid]::NewGuid().ToString("N") + ".msi")
 try {
     Get-ChocolateyWebFile -PackageName $packageId -FileFullPath $msi -Url $asset.Url -Checksum $asset.Sha -ChecksumType 'sha256' | Out-Null
     # Read the exact ProductCode from the verified MSI before invoking it.
@@ -149,9 +152,10 @@ Install-BinFile -Name $asset.Alias -Path $entry
 def render(package):
     package_id = required(package, "id").lower()
     version = required(package, "version")
-    if (not SAFE_ID.fullmatch(package_id) or not SAFE_VERSION.fullmatch(version) or
+    if ((not SAFE_ID.fullmatch(package_id) and package_id != LEGACY_PACKAGE_ID)
+            or not SAFE_VERSION.fullmatch(version) or
             any(int(segment) > 2147483647 for segment in version.split("."))):
-        raise ValueError("expected a mariana.* package ID and a two- or three-part numeric version")
+        raise ValueError("expected a supermarsx.* package ID (or the Synology legacy ID) and a two- or three-part numeric version")
     if version.count(".") == 1:
         version += ".0"
     required(package, "license")
@@ -180,7 +184,16 @@ def render(package):
         choices[arch] = asset
     if len(kinds) != 1 or len(scopes) != 1 or len(aliases) > 1:
         raise ValueError(f"{package_id}: architectures must use the same installer type, scope and shim name")
-    install = PREAMBLE + f"$packageId = {quote(package_id)}\n" + "$asset = switch ($native) {\n"
+    install = PREAMBLE + f"$packageId = {quote(package_id)}\n"
+    if package_id in {PACKAGE_ID, LEGACY_PACKAGE_ID}:
+        other = LEGACY_PACKAGE_ID if package_id == PACKAGE_ID else PACKAGE_ID
+        install += (
+            f"$otherPackage = Join-Path $env:ChocolateyInstall {quote('lib/' + other)}\n"
+            "if (Test-Path -LiteralPath $otherPackage -PathType Container) {\n"
+            f"    throw 'The packages share one command. Uninstall {other} before installing {package_id}.'\n"
+            "}\n"
+        )
+    install += "$asset = switch ($native) {\n"
     for arch, asset in sorted(choices.items()):
         members = "; ".join(f"{key} = {quote(value)}" for key, value in asset.items())
         install += f"    {quote(ARCHITECTURES[arch])} {{ @{{ {members} }} }}\n"
@@ -209,7 +222,15 @@ def generate(catalog, output):
     packages = catalog.get("packages")
     if not isinstance(packages, list) or not packages:
         raise ValueError("catalog must contain at least one package")
-    rendered = [render(package) for package in packages]
+    # Keep the canonical REST catalog free of duplicate WinGet results. Publish
+    # a separate Chocolatey compatibility package from the same verified ZIPs.
+    legacy = [
+        dict(package, id=LEGACY_ID, name=f"{required(package, 'name')} (legacy ID)",
+             description=f"{required(package, 'description')} Existing installations only. "
+                         f"New installations should use {PACKAGE_ID}.")
+        for package in packages if required(package, "id").lower() == PACKAGE_ID
+    ]
+    rendered = [render(package) for package in [*packages, *legacy]]
     ids = {row[0] for row in rendered}
     if len(ids) != len(rendered):
         raise ValueError("duplicate Chocolatey package ID")
