@@ -1228,10 +1228,20 @@ mod tests {
     }
 
     fn start(root: &Path, extra: &[&str], keep: Option<usize>) -> Harness {
+        start_from(Arc::new(FsSource), root, extra, keep)
+    }
+
+    fn start_from(
+        source: Arc<dyn DirSource>,
+        root: &Path,
+        extra: &[&str],
+        keep: Option<usize>,
+    ) -> Harness {
         let (sender, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let sent = AtomicUsize::new(0);
-        let handle = spawn_poller(
+        let handle = spawn_poller_from(
+            source,
             "r".to_owned(),
             root.to_path_buf(),
             filter(root, extra),
@@ -1295,15 +1305,48 @@ mod tests {
 
     #[test]
     fn the_poller_reports_backend_then_the_first_difference() {
+        struct ReportSecondWalk {
+            root: PathBuf,
+            reads: AtomicUsize,
+            ready: mpsc::Sender<()>,
+        }
+
+        impl DirSource for ReportSecondWalk {
+            fn list(&self, dir: &Path) -> io::Result<Vec<Listed>> {
+                if dir == self.root && self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    // The next walk cannot start until the first baseline was accepted.
+                    let _ = self.ready.send(());
+                }
+                FsSource.list(dir)
+            }
+        }
+
         let dir = TempDir::new("e2e");
-        dir.write("a/f.txt", "f");
-        let harness = start(dir.path(), &[], None);
+        dir.write("source/a/f.txt", "f");
+        dir.write("staged.txt", "n");
+        let root = dir.path().join("source");
+        let (ready, baseline) = mpsc::channel();
+        let harness = start_from(
+            Arc::new(ReportSecondWalk {
+                root: root.clone(),
+                reads: AtomicUsize::new(0),
+                ready,
+            }),
+            &root,
+            &[],
+            None,
+        );
         assert_eq!(
             harness.next(),
             backend(BackendReason::WatchLimit, "limit 8")
         );
+        baseline
+            .recv_timeout(Duration::from_secs(10))
+            .expect("poller took the first baseline");
         harness.quiet(Duration::from_millis(450));
-        dir.write("a/new.txt", "n");
+        // A direct write exposes a new path before its contents are stable.
+        // This fixture intends exactly one change, so publish a closed file.
+        fs::rename(dir.path().join("staged.txt"), root.join("a/new.txt")).unwrap();
         assert_eq!(
             harness.next(),
             ChangeEvent::Changed {
