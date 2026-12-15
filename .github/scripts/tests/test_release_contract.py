@@ -572,6 +572,7 @@ class WorkflowWiringTests(unittest.TestCase):
             "actions/configure-pages": "45bfe0192ca1faeb007ade9deae92b16b8254a0d",
             "actions/deploy-pages": "368f82528645a54fb793d4d04e342629a3f51346",
             "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+            "actions/setup-dotnet": "9a946fdbd5fb07b82b2f5a4466058b876ab72bb2",
             "actions/setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1",
             "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "actions/upload-pages-artifact": "fc324d3547104276b827a68afc52ff2a11cc49c9",
@@ -616,6 +617,7 @@ class WorkflowWiringTests(unittest.TestCase):
                 "ubuntu-24.04",
                 "ubuntu-24.04-arm",
                 "windows-11-vs2026-arm",
+                "windows-2025",
                 "windows-2025-vs2026",
             },
         )
@@ -921,6 +923,11 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.event == 'push'", workflow)
         self.assertIn("github.event.workflow_run.head_branch == 'main'", workflow)
         self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", workflow)
+        for guard in (
+            "github.event.workflow_run.head_commit.message != ''",
+            "!contains(github.event.workflow_run.head_commit.message, '[skip release]')",
+        ):
+            self.assertEqual(workflow.count(guard), 2)
         self.assertIn("cancel-in-progress: false", workflow)
         publish_release = workflow.index("\n  publish-release:")
         publish_image = workflow.index("\n  publish-image:")
