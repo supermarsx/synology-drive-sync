@@ -99,7 +99,7 @@ libc = "0.2.191"
 # (`watch::TreeWatch`): inotify, poll(2) on its descriptor, and the parent-death signal that stops
 # a watcher whose controller died. Safe wrappers only, so the library stays `forbid(unsafe_code)`.
 nix = { version = "0.31.3", default-features = false, features = ["inotify", "poll", "process", "signal"] }
-zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false, features = ["crypto-rust"] }
 
 [features]
 # `SDSYNC_FAULT_BLOCK=read_dir:*/slow` blocks the watcher's directory walk forever on a matching
